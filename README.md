@@ -33,7 +33,7 @@ sift --version
 
 装完即可用,不需要再做任何事：
 
-- **需要机器上有 Python 3.10+**。`sift` 是 Python 程序,npm 包里带的是它的 wheel;第一次运行 `sift` 时自动在 `~/.cache/sift/venv/<版本>/` 建一个独立的 Python 环境,把 sift 和它的依赖装进去(一次性,约半分钟,需要能访问 PyPI 或你配置的 pip 镜像)。不碰系统 Python,不需要 `pip`,没有安装脚本。
+- **需要机器上有 Python 3.10+**。`sift` 是 Python 程序,npm 包里带的是它的 wheel;第一次运行 `sift` 时自动在 `~/.cache/sift/venv/<版本>/` 建一个独立的 Python 环境,把 sift 和它的依赖装进去(一次性,约半分钟,需要能访问 PyPI 或你配置的 pip 镜像)。直连 PyPI 不通时,会自动改用清华镜像再试一次;想关掉这个兜底:`SIFT_PIP_FALLBACK=off`。你自己指定了下载源(环境变量 `PIP_INDEX_URL` 或 pip.conf 里的 `index-url`)的话,只用你指定的源。不碰系统 Python,不需要 `pip`,没有安装脚本。
   首次运行时想指定用哪个解释器:`SIFT_PYTHON=/path/to/python3`。删掉 `~/.cache/sift/venv/` 即可让它重建。
 - **sift-guide 自动同步**：`sift` 每次启动时核对 sift-guide skill，把它装进 Claude Code (`~/.claude/skills/`) 和 opencode (`~/.config/opencode/skills/`)；升级 sift 后，第一次运行 `sift` 就会更新到新版本。你自己改过的文件不会被覆盖，删掉后不会再装回。不想要：`SIFT_GUIDE=off`。
 - **给 insight 用**：context-insight / cannbot-insight 的审计按命令名 `sift` 调用,装完直接审计。

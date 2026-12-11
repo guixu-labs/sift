@@ -93,8 +93,8 @@ test('wheelPath finds the single wheel in python/ regardless of its version stri
 // 一个「假地」准备环境:按调用参数在 envDir 下摆出 venv 的样子,不调任何 Python
 const envDirOf = (args) => args[args.indexOf('venv') + 1]
 
-function fakeInstallRun(log, { venvFails = false, pipFails = false } = {}) {
-  return (command, args) => {
+function fakeInstallRun(log, { venvFails = false, pipFails = false, configIndexUrl = null } = {}) {
+  return (command, args, options = {}) => {
     log.push([command, ...args].join(' '))
     const fail = (message) => ({ status: 1, stdout: '', stderr: message })
     if (args.includes('venv')) {
@@ -103,9 +103,18 @@ function fakeInstallRun(log, { venvFails = false, pipFails = false } = {}) {
       fs.writeFileSync(path.join(envDirOf(args), 'bin', 'python'), '')
       return { status: 0, stdout: '', stderr: '' }
     }
+    // 下载源探测:config list 能列出 [install] 段的 index-url(config get global.index-url 只认 [global],会漏);
+    // 给了 configIndexUrl 表示用户把它写进 pip.conf 的 [install] 段——list 看得见,get global.index-url 查不到。
+    if (args.includes('config') && args.at(-1) === 'list') {
+      return configIndexUrl ? { status: 0, stdout: `install.index-url='${configIndexUrl}'\n`, stderr: '' } : { status: 0, stdout: '', stderr: '' }
+    }
+    if (args.includes('config') && args.at(-1) === 'global.index-url') {
+      return { status: 1, stdout: '', stderr: 'ERROR: No such key - global.index-url' }
+    }
     if (args.includes('pip')) {
-      if (pipFails) return fail('Read timed out.')
-      const sitePackages = args.includes('--target') ? args.at(-2) : path.join(command, '..', '..', 'lib', 'python3.12', 'site-packages')
+      // pipFails 可以是「看这一次的下载源决定装不装得上」的函数
+      if (typeof pipFails === 'function' ? pipFails(options.env) : pipFails) return fail('Read timed out.')
+      const sitePackages = args.includes('--target') ? args[args.indexOf('--target') + 1] : path.join(command, '..', '..', 'lib', 'python3.12', 'site-packages')
       fs.mkdirSync(path.join(sitePackages, 'sift'), { recursive: true })
       fs.writeFileSync(path.join(sitePackages, 'sift', '__init__.py'), '')
       if (!args.includes('--target')) fs.writeFileSync(path.join(command, '..', 'sift'), '')
@@ -164,10 +173,177 @@ test('provision reports every attempted mode and leaves no half-built environmen
     const run = fakeInstallRun([], { venvFails: true, pipFails: true })
     assert.throws(
       () => provision({ python: { command: 'python3', args: [], major: 3, minor: 12 }, wheel: '/pkg/w.whl', version: '2.7.0', envDir, env: {}, run, warn: () => {} }),
-      (error) => error instanceof PythonError && /Tried:\n  venv: .*ensurepip is not available\n  target: .*Read timed out\./s.test(error.message) && /run sift again/.test(error.message),
+      (error) =>
+        error instanceof PythonError &&
+        /Tried:\n  venv: .*ensurepip is not available\n  target: .*Read timed out\..*Tsinghua PyPI mirror.*Read timed out\./s.test(error.message) &&
+        /run sift again.*Both PyPI and the Tsinghua PyPI mirror were tried/.test(error.message),
     )
     assert.equal(fs.existsSync(envDir), false, 'half-built environment must be removed so the next run starts clean')
     assert.equal(fs.existsSync(`${envDir}.lock`), false, 'lock must be released even on failure')
+  })
+})
+
+const pipCalls = (log) => log.filter((entry) => entry.includes('pip install'))
+const provisionOptions = (envDir, env, log, flags) => ({
+  python: { command: 'python3', args: [], major: 3, minor: 12 },
+  wheel: '/pkg/w.whl',
+  version: '2.7.0',
+  envDir,
+  env,
+  run: fakeInstallRun(log, flags),
+  warn: () => {},
+})
+
+test('pip is told to wait longer and retry more often than its defaults', async () => {
+  await withTemp(async (dir) => {
+    const log = []
+    provision(provisionOptions(path.join(dir, 'venv', '2.7.0'), {}, log))
+    assert.match(pipCalls(log)[0], / \/pkg\/w\.whl --timeout 30 --retries 8$/)
+  })
+})
+
+test('when PyPI cannot be reached, pip is retried against the Tsinghua mirror and the environment is ready afterwards', async () => {
+  await withTemp(async (dir) => {
+    const envDir = path.join(dir, 'venv', '2.7.0')
+    const log = []
+    const pipAttempts = []
+    const warnings = []
+    const base = fakeInstallRun(log, { pipFails: (pipEnv) => !pipEnv.PIP_INDEX_URL })
+    const run = (command, args, options) => {
+      if (args.includes('install')) pipAttempts.push({ index: options.env.PIP_INDEX_URL, timeout: options.timeout })
+      return base(command, args, options)
+    }
+    const runtime = provision({ ...provisionOptions(envDir, {}, log), run, warn: (message) => warnings.push(message) })
+
+    assert.equal(isReady(envDir, '2.7.0'), true)
+    assert.equal(runtime.command, path.join(envDir, 'bin', 'sift'))
+    assert.equal(pipAttempts.length, 2, 'one attempt per download source')
+    assert.equal(pipAttempts[0].index, undefined, 'the first attempt uses whatever source the user already has')
+    assert.equal(pipAttempts[0].timeout, 3 * 60_000, 'a source that is not answering is not given the full time budget')
+    assert.equal(pipAttempts[1].index, 'https://pypi.tuna.tsinghua.edu.cn/simple')
+    assert.equal(pipAttempts[1].timeout, 15 * 60_000)
+    assert.ok(log.every((line) => !line.includes('--target')), 'a download problem must not send the launcher on to pip --target')
+    assert.equal(warnings.length, 2)
+    assert.match(warnings[1], /retrying with the Tsinghua PyPI mirror.*SIFT_PIP_FALLBACK=off/)
+  })
+})
+
+test('a download that fails on every source is not retried again through pip --target', async () => {
+  await withTemp(async (dir) => {
+    const envDir = path.join(dir, 'venv', '2.7.0')
+    const log = []
+    assert.throws(
+      () => provision(provisionOptions(envDir, {}, log, { pipFails: true })),
+      (error) => error instanceof PythonError && /^  venv: pip install failed[\s\S]*\n    pip install \(Tsinghua PyPI mirror\) failed/.test(error.message.split('Tried:\n')[1]) && !error.message.includes('target:'),
+    )
+    assert.equal(pipCalls(log).length, 2)
+    assert.equal(fs.existsSync(envDir), false)
+  })
+})
+
+test('a pip install killed by the outer timeout counts as a download failure and stops the launcher', async () => {
+  await withTemp(async (dir) => {
+    const envDir = path.join(dir, 'venv', '2.7.0')
+    const log = []
+    const run = (command, args, options = {}) => {
+      log.push([command, ...args].join(' '))
+      if (args.includes('venv')) {
+        fs.mkdirSync(path.join(envDirOf(args), 'bin'), { recursive: true })
+        fs.writeFileSync(path.join(envDirOf(args), 'bin', 'python'), '')
+        return { status: 0, stdout: '', stderr: '' }
+      }
+      if (args.includes('config')) return { status: 0, stdout: '', stderr: '' }
+      if (args.includes('pip')) {
+        // 外层 timeout 到点:spawnSync 留下 error.code=ETIMEDOUT,message 形如「spawnSync python3 ETIMEDOUT」,
+        // 小写后是 etimedout,不含带空格的 timed out。
+        const error = new Error('spawnSync python3 ETIMEDOUT')
+        error.code = 'ETIMEDOUT'
+        return { error }
+      }
+      throw new Error(`unexpected call: ${command} ${args.join(' ')}`)
+    }
+    assert.throws(
+      () => provision({ python: { command: 'python3', args: [], major: 3, minor: 12 }, wheel: '/pkg/w.whl', version: '2.7.0', envDir, env: {}, run, warn: () => {} }),
+      (error) => error instanceof PythonError && /Both PyPI and the Tsinghua PyPI mirror were tried/.test(error.message),
+    )
+    assert.equal(pipCalls(log).length, 2, 'the spawn-level timeout is a download failure: the mirror is tried, then the launcher stops')
+    assert.ok(log.every((line) => !line.includes('--target')), 'a spawn-level timeout must not send the launcher on to pip --target')
+  })
+})
+
+test('the mirror retry is skipped when the user turned it off or chose a download source of their own', async () => {
+  await withTemp(async (dir) => {
+    for (const env of [{ SIFT_PIP_FALLBACK: 'off' }, { PIP_INDEX_URL: 'https://mirrors.example.com/simple' }]) {
+      const log = []
+      const pipAttempts = []
+      const base = fakeInstallRun(log, { pipFails: true })
+      const run = (command, args, options) => {
+        if (args.includes('install')) pipAttempts.push(options)
+        return base(command, args, options)
+      }
+      assert.throws(
+        () => provision({ ...provisionOptions(path.join(dir, 'venv', '2.7.0'), env, log), run }),
+        (error) => error instanceof PythonError && /Both PyPI and the Tsinghua/.test(error.message) === false && /PIP_INDEX_URL/.test(error.message),
+        `${JSON.stringify(env)}: the failure message must point at PIP_INDEX_URL instead of claiming the mirror was tried`,
+      )
+      assert.equal(pipAttempts.length, 1, `${JSON.stringify(env)}: exactly one download source may be tried`)
+      assert.equal(pipAttempts[0].timeout, 15 * 60_000, 'without a second source the only attempt gets the full time budget')
+    }
+  })
+})
+
+test('a pip failure that is not network-related still falls back to pip --target', async () => {
+  await withTemp(async (dir) => {
+    const envDir = path.join(dir, 'venv', '2.7.0')
+    const log = []
+    const run = (command, args, options = {}) => {
+      log.push([command, ...args].join(' '))
+      const fail = (message) => ({ status: 1, stdout: '', stderr: message })
+      if (args.includes('venv')) {
+        fs.mkdirSync(path.join(envDirOf(args), 'bin'), { recursive: true })
+        fs.writeFileSync(path.join(envDirOf(args), 'bin', 'python'), '')
+        return { status: 0, stdout: '', stderr: '' }
+      }
+      if (args.includes('config') && args.at(-1) === 'list') {
+        return { status: 0, stdout: '', stderr: '' }
+      }
+      if (args.includes('pip')) {
+        // venv 里 ensurepip 的旧 pip 解析不了依赖(resolver 报错,与网络无关);--target 用基础解释器更新的 pip 装上
+        if (!args.includes('--target')) return fail('ERROR: No matching distribution found for sift')
+        const sitePackages = args[args.indexOf('--target') + 1]
+        fs.mkdirSync(path.join(sitePackages, 'sift'), { recursive: true })
+        fs.writeFileSync(path.join(sitePackages, 'sift', '__init__.py'), '')
+        return { status: 0, stdout: '', stderr: '' }
+      }
+      if (args.at(-1).includes('sys.executable')) return { status: 0, stdout: process.execPath, stderr: '' }
+      throw new Error(`unexpected call: ${command} ${args.join(' ')}`)
+    }
+    const runtime = provision({ python: { command: 'python3', args: [], major: 3, minor: 12 }, wheel: '/pkg/w.whl', version: '2.7.0', envDir, env: {}, run, warn: () => {} })
+
+    assert.equal(isReady(envDir, '2.7.0'), true)
+    assert.match(runtime.args.at(-1), /from sift\.cli\.main import main/)
+    assert.ok(log.some((line) => line.includes('--target')), 'a non-network pip failure must still let --target try')
+  })
+})
+
+test('an index-url in pip.conf suppresses the mirror retry, including one in the [install] section', async () => {
+  await withTemp(async (dir) => {
+    const envDir = path.join(dir, 'venv', '2.7.0')
+    const log = []
+    const pipAttempts = []
+    // configIndexUrl 落在 [install] 段:`pip config list` 能看到 install.index-url,`pip config get global.index-url` 查不到。
+    const base = fakeInstallRun(log, { pipFails: true, configIndexUrl: 'https://user.example.com/simple' })
+    const run = (command, args, options) => {
+      if (args.includes('install')) pipAttempts.push(options)
+      return base(command, args, options)
+    }
+    assert.throws(
+      () => provision({ python: { command: 'python3', args: [], major: 3, minor: 12 }, wheel: '/pkg/w.whl', version: '2.7.0', envDir, env: {}, run, warn: () => {} }),
+      (error) => error instanceof PythonError && /Both PyPI and the Tsinghua/.test(error.message) === false && /pip\.conf/.test(error.message),
+      'a pip.conf index-url must suppress the mirror retry and be named in the failure hint',
+    )
+    assert.equal(pipAttempts.length, 1, 'exactly one download source may be tried')
+    assert.equal(pipAttempts[0].timeout, 15 * 60_000, 'without a second source the only attempt gets the full time budget')
   })
 })
 
