@@ -1,6 +1,6 @@
 {
   "name": "context-sift",
-  "version": "2.7.0",
+  "version": "2.7.1",
   "description": "Evaluator and compliance auditor for agent skills - npm distribution (needs Python 3.10+; dependencies are installed on first run)",
   "license": "Apache-2.0",
   "repository": {

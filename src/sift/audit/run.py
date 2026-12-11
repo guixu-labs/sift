@@ -22,7 +22,20 @@ from sift.errors import InputError
 
 
 SCHEMA_ID = "urn:workflow-bundle:v1"
-SCHEMA_SHA256 = "96e1849c164abed1163a08fef866c8c204caa70a2812ed91c13ac38d8c9c8d07"
+# bundle 随包分发的 workflow.schema.json:只信任内容哈希(SHA-256)登记在下面的版本。
+#
+# 导出方是 insight(契约与信任清单在 context-insight 的 src/lib/run/schema-validate.ts)。契约有变化时
+# insight 会登记新版本的哈希,存量 bundle 仍带着旧版本;这里必须同步登记,否则新导出的 bundle 无法对账
+# (1.0.9 增加验收状态 stopped 时漏过一次)。两个版本的文件在 tests/fixtures/workflow-bundle/,
+# 测试保证登记的哈希与文件一一对应。
+TRUSTED_SCHEMA_SHA256S = frozenset(
+    {
+        # 契约初版:验收状态 passed / failed / running
+        "96e1849c164abed1163a08fef866c8c204caa70a2812ed91c13ac38d8c9c8d07",
+        # insight 1.0.9 起:验收状态增加 stopped(验收被停止,本轮无结论)
+        "d8eba1abac8008a259dd3602b436b03816b1ed63c99439d13bf7321619063a0f",
+    }
+)
 _TASK_ID = re.compile(r'<task\b[^>]*\bid="([^"]+)"')
 
 
@@ -52,6 +65,29 @@ def _read_json(path: Path) -> dict:
     return data
 
 
+def _load_bundled_schema(schema_path: Path) -> dict:
+    """读 bundle 随包的 workflow.schema.json,只接受哈希已登记的版本。
+
+    这份 schema 只用来校验 workflow.json 的成员结构,不校验会话 JSONL。bundle 来自导出方而不是 sift 自己,
+    所以先确认内容是登记过的版本,再拿它做校验。
+    """
+    try:
+        raw_schema = schema_path.read_bytes()
+    except OSError as exc:
+        raise InputError(f"run 缺少 workflow.schema.json: {schema_path}") from exc
+    digest = hashlib.sha256(raw_schema).hexdigest()
+    if digest not in TRUSTED_SCHEMA_SHA256S:
+        registered = "、".join(sorted(TRUSTED_SCHEMA_SHA256S))
+        raise InputError(
+            f"{schema_path}: workflow.schema.json 不是 sift 认可的版本，实际 SHA-256 {digest}；"
+            f"已登记的版本: {registered}。bundle 的契约有更新时,需要同步登记新版本的哈希"
+        )
+    schema = _read_json(schema_path)
+    if schema.get("$id") != SCHEMA_ID or schema.get("$schema") != "http://json-schema.org/draft-07/schema#":
+        raise InputError(f"{schema_path}: 不支持的 workflow schema 版本")
+    return schema
+
+
 def _within(root: Path, raw: str) -> Path:
     candidate = (root / raw).resolve()
     if not candidate.is_relative_to(root):
@@ -63,19 +99,7 @@ def load_run_bundle(path: Path) -> RunBundle:
     root = path.resolve()
     if not root.is_dir():
         raise InputError(f"run 目录不存在: {path}")
-    schema_path = root / "workflow.schema.json"
-    try:
-        raw_schema = schema_path.read_bytes()
-    except OSError as exc:
-        raise InputError(f"run 缺少 workflow.schema.json: {schema_path}") from exc
-    # Trust the schema shipped with the run only when it matches the pinned
-    # contract. It validates workflow.json membership, not session JSONL.
-    digest = hashlib.sha256(raw_schema).hexdigest()
-    if digest != SCHEMA_SHA256:
-        raise InputError(f"{schema_path}: schema SHA-256 不匹配，期望 {SCHEMA_SHA256}，实际 {digest}")
-    schema = _read_json(schema_path)
-    if schema.get("$id") != SCHEMA_ID or schema.get("$schema") != "http://json-schema.org/draft-07/schema#":
-        raise InputError(f"{schema_path}: 不支持的 workflow schema 版本")
+    schema = _load_bundled_schema(root / "workflow.schema.json")
     manifest = _read_json(root / "workflow.json")
     if manifest.get("schema") != "workflow-bundle" or manifest.get("version") != 1:
         raise InputError(f"{root / 'workflow.json'}: 不支持的 run 契约版本")

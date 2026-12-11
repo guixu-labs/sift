@@ -153,6 +153,29 @@ def test_audit_sift_error_prints_triage(monkeypatch, tmp_path):
     assert "--timeout" in r.output or "--max-turns" in r.output
 
 
+def test_audit_input_error_prints_the_reason_without_triage(monkeypatch, tmp_path):
+    """输入类错误(文件、参数、bundle 契约不对):只打印错误本身,不附「根因: unknown — (未识别根因)」。
+
+    这类错误的原因就是错误信息,根因分析是给运行中的故障(模型调用超时、限流等)用的。
+    """
+    from sift.errors import InputError
+
+    class _BadInputAuditor:
+        @staticmethod
+        def audit(*a, **kw):
+            raise InputError("workflow.schema.json 不是 sift 认可的版本")
+
+    monkeypatch.setattr("sift.cli.commands.audit.TranscriptAuditor", lambda: _BadInputAuditor())
+
+    r = runner.invoke(
+        app,
+        ["audit", str(_skill_dir(tmp_path)), "--transcript", str(_transcript(tmp_path)), "-o", str(tmp_path / "o")],
+    )
+    assert r.exit_code == 2
+    assert "Error: workflow.schema.json 不是 sift 认可的版本" in r.output
+    assert "根因" not in r.output
+
+
 def test_audit_writes_report_and_prints_summary(monkeypatch, tmp_path):
     fake, tp, out, r = _run_default_audit(monkeypatch, tmp_path)
     assert r.exit_code == 0, r.output

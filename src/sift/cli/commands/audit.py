@@ -974,8 +974,11 @@ def _run_audit_command(
             report.warnings.extend(prepared.run_metadata["warnings"])
     except SiftError as exc:
         console.print(f"[red]Error:[/red] {exc}")
-        triage = classify_error(str(exc))
-        console.print((f"[yellow]根因:[/yellow] {triage.root_cause} — {triage.suggestion}"))
+        # 根因分析针对运行中的故障(模型调用超时、限流、认证失败等),给出排查方向。
+        # 输入类错误(文件、参数、bundle 契约不对)的原因就是上面这条信息本身,不再附一行「未识别根因」。
+        if not isinstance(exc, InputError):
+            triage = classify_error(str(exc))
+            console.print((f"[yellow]根因:[/yellow] {triage.root_cause} — {triage.suggestion}"))
         raise typer.Exit(code=exc.exit_code) from exc
     finally:
         temporary.cleanup()

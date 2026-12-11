@@ -9,7 +9,14 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from sift.audit.run import convert_run_member, find_target_calls, load_run_bundle
+from sift.audit import run as run_mod
+from sift.audit.run import (
+    SCHEMA_ID,
+    TRUSTED_SCHEMA_SHA256S,
+    convert_run_member,
+    find_target_calls,
+    load_run_bundle,
+)
 from sift.audit.slice import slice_transcript
 from sift.errors import InputError
 from sift.evals.structured import load_structured_records
@@ -24,15 +31,31 @@ def _native(role: str, content, timestamp: str = "2026-01-01T00:00:00Z") -> dict
     return {"type": role, "message": {"role": role, "content": content}, "timestamp": timestamp}
 
 
-def _bundle(tmp_path: Path, monkeypatch) -> Path:
-    schema = {
-        "$id": "urn:workflow-bundle:v1", "$schema": "http://json-schema.org/draft-07/schema#",
-        "type": "object", "required": ["id", "data"],
-        "properties": {"data": {"type": "object", "required": ["members"]}},
-    }
-    raw = json.dumps(schema).encode()
-    (tmp_path / "workflow.schema.json").write_bytes(raw)
-    monkeypatch.setattr("sift.audit.run.SCHEMA_SHA256", hashlib.sha256(raw).hexdigest())
+FIXTURES = Path(__file__).parent.parent / "fixtures" / "workflow-bundle"
+# 契约初版 → insight 1.0.9 起的版本(验收状态增加 stopped);与 run_mod.TRUSTED_SCHEMA_SHA256S 里的两条一一对应
+SHIPPED_SCHEMAS = {
+    "96e1849c164abed1163a08fef866c8c204caa70a2812ed91c13ac38d8c9c8d07": FIXTURES / "v1.legacy-schema.json",
+    "d8eba1abac8008a259dd3602b436b03816b1ed63c99439d13bf7321619063a0f": FIXTURES / "v1.schema.json",
+}
+
+
+def _bundle(tmp_path: Path, monkeypatch, schema_file: Path | None = None) -> Path:
+    """搭一个最小的 run bundle。
+
+    ``schema_file`` 给出时原样放进 bundle(用来测真实登记过的契约文件);缺省时写一份只够本测试用的
+    精简 schema,并把它登记为唯一信任的版本——用例只关心成员结构,不依赖生产环境的信任清单。
+    """
+    if schema_file is not None:
+        (tmp_path / "workflow.schema.json").write_bytes(schema_file.read_bytes())
+    else:
+        schema = {
+            "$id": "urn:workflow-bundle:v1", "$schema": "http://json-schema.org/draft-07/schema#",
+            "type": "object", "required": ["id", "data"],
+            "properties": {"data": {"type": "object", "required": ["members"]}},
+        }
+        raw = json.dumps(schema).encode()
+        (tmp_path / "workflow.schema.json").write_bytes(raw)
+        monkeypatch.setattr(run_mod, "TRUSTED_SCHEMA_SHA256S", frozenset({hashlib.sha256(raw).hexdigest()}))
     member = {"id": "m1", "kind": "session", "sessionId": "s1", "location": "sessions/s1.native"}
     manifest = {"schema": "workflow-bundle", "version": 1, "id": "run1", "kind": "workflow",
                 "data": {"members": [{"id": "nested", "kind": "workflow", "data": {"members": [member]}}]}}
@@ -86,7 +109,7 @@ def test_schema_hash_and_path_boundary(tmp_path, monkeypatch):
     native = root / "sessions/s1.native/s1.jsonl"
     _write_jsonl(native, [_native("user", "hello")])
     (root / "workflow.schema.json").write_text("{}", encoding="utf-8")
-    with pytest.raises(InputError, match="SHA-256"):
+    with pytest.raises(InputError, match="不是 sift 认可的版本"):
         load_run_bundle(root)
 
     _bundle(root, monkeypatch)
@@ -95,6 +118,49 @@ def test_schema_hash_and_path_boundary(tmp_path, monkeypatch):
     (root / "workflow.json").write_text(json.dumps(manifest), encoding="utf-8")
     with pytest.raises(InputError, match="越出"):
         load_run_bundle(root)
+
+
+@pytest.mark.parametrize("digest", sorted(SHIPPED_SCHEMAS))
+def test_every_registered_schema_version_is_accepted(tmp_path, digest):
+    """insight 导出的 bundle 带着哪一版契约都必须能对账:存量 bundle 是初版,1.0.9 之后导出的是带 stopped 的版本。"""
+    root = _bundle(tmp_path, None, SHIPPED_SCHEMAS[digest])
+    # 真实契约要求成员带起止时间、会话文件在盘,清单按它的要求写全
+    manifest = {
+        "schema": "workflow-bundle", "version": 1, "id": "run1", "kind": "workflow", "name": "run1",
+        "startedAt": "2026-01-01T00:00:00Z", "finishedAt": "2026-01-01T00:00:00Z",
+        "data": {"members": [{
+            "id": "m1", "kind": "session", "sessionId": "s1", "location": "sessions/s1.native",
+            "startedAt": "2026-01-01T00:00:00Z", "finishedAt": "2026-01-01T00:00:00Z",
+        }]},
+    }
+    (root / "workflow.json").write_text(json.dumps(manifest), encoding="utf-8")
+    _write_jsonl(root / "sessions/s1.native/s1.jsonl", [_native("user", "hello")])
+
+    bundle = load_run_bundle(root)
+
+    assert json.loads((root / "workflow.schema.json").read_text(encoding="utf-8"))["$id"] == SCHEMA_ID
+    assert bundle.run_id == "run1" and [m.session_id for m in bundle.members] == ["s1"]
+
+
+def test_registered_hashes_match_the_shipped_schema_files():
+    """信任清单里的每一条都对应一份真实存在的契约文件,不多不少(防止哈希抄错,或登记了没有文件的版本)。"""
+    assert TRUSTED_SCHEMA_SHA256S == frozenset(SHIPPED_SCHEMAS)
+    for digest, file in SHIPPED_SCHEMAS.items():
+        assert hashlib.sha256(file.read_bytes()).hexdigest() == digest, file.name
+
+
+def test_unregistered_schema_is_rejected_with_its_digest(tmp_path, monkeypatch):
+    root = _bundle(tmp_path, monkeypatch)
+    (root / "workflow.schema.json").write_text(
+        json.dumps({"$id": SCHEMA_ID, "$schema": "http://json-schema.org/draft-07/schema#", "type": "object"}),
+        encoding="utf-8",
+    )
+    foreign = hashlib.sha256((root / "workflow.schema.json").read_bytes()).hexdigest()
+    with pytest.raises(InputError) as caught:
+        load_run_bundle(root)
+    # 报错里给出实际哈希,方便对照导出方登记的版本
+    assert foreign in str(caught.value)
+    assert "不是 sift 认可的版本" in str(caught.value)
 
 
 def test_run_rejects_unsupported_manifest_schema_name(tmp_path, monkeypatch):
