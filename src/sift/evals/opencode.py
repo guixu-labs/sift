@@ -168,6 +168,20 @@ def _normalize_opencode_v2_message(m: dict) -> dict | None:
     return None
 
 
+def skill_span_has_execution(span: list[dict]) -> bool:
+    """A Skill span starts at its load. Count other tools or later assistant text."""
+    if not span:
+        return False
+    load_index = span[0]["_sift_message_index"]
+    return any(
+        (block["type"] == "tool_use" and block["name"] != "Skill")
+        or (record["_sift_message_index"] > load_index and block["type"] == "text" and block["text"].strip())
+        for record in span
+        if record["message"]["role"] == "assistant"
+        for block in record["message"]["content"]
+    )
+
+
 def build_digest_from_opencode(path: Path, root: str | None = None, *, locate_turns: bool = False) -> SessionDigest:
     """解析 opencode export 单 session → SessionDigest(薄封装,与 cc build_digest 同形)。
 
@@ -185,15 +199,10 @@ def build_digest_from_opencode(path: Path, root: str | None = None, *, locate_tu
     anchor = info.get("_sift_skill_slice")
     if isinstance(anchor, dict) and anchor.get("name"):
         d.skill_used = anchor["name"]
-        # Tool output is the loaded declaration itself, not proof of execution.
-        has_execution = any(
-            (block["type"] == "tool_use" and block["name"] != "Skill")
-            or (record["_sift_message_index"] > 0 and block["type"] == "text" and block["text"].strip())
-            for record in records
-            if record["message"]["role"] == "assistant"
-            for block in record["message"]["content"]
-        )
-        d.evidence_metadata["opencode_skill_slice"] = {**anchor, "has_execution": has_execution}
+        # Older slices did not persist the decision. Use only slice-local indices for those.
+        if "has_execution" not in anchor:
+            anchor = {**anchor, "has_execution": skill_span_has_execution(records)}
+        d.evidence_metadata["opencode_skill_slice"] = anchor
     elif info.get("agent"):
         d.skill_used = info["agent"]
     return d

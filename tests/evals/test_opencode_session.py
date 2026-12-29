@@ -745,7 +745,7 @@ def test_skill_slices_group_parallel_calls_and_ignore_failed_loads(tmp_path):
         [load("C", "error") | {"callID": "failed"}],
         [load("C", "running"), load("C", None), load("")],
         [{"type": "text", "text": "shared"}],
-        [load("A")],
+        [load("A"), {"type": "text", "text": "loading"}],
         [load("D")],
     ]
     messages = [{"info": {"id": str(i), "role": "assistant", "agent": "executor"}, "parts": group}
@@ -757,6 +757,9 @@ def test_skill_slices_group_parallel_calls_and_ignore_failed_loads(tmp_path):
     assert [m["info"]["id"] for m in first["messages"]] == ["1", "2", "3", "4"]
     assert other["messages"] == first["messages"]
     assert [m["info"]["id"] for m in second["messages"]] == ["5"]
+    assert first["info"]["_sift_skill_slice"]["has_execution"] is True
+    assert second["info"]["_sift_skill_slice"]["message_indices"] == [5]
+    assert second["info"]["_sift_skill_slice"]["has_execution"] is False
     ids = set()
     for segment, name in [(first, "A"), (second, "A"), (other, "B")]:
         sliced = tmp_path / "slice.json"
@@ -774,6 +777,11 @@ def test_skill_slices_group_parallel_calls_and_ignore_failed_loads(tmp_path):
     sliced.write_text(json.dumps(second))
     with pytest.raises(SiftError, match="缺少后续执行证据"):
         rebuild(sliced)
+
+    # Legacy slices lack the persisted decision and have local message indices.
+    del second["info"]["_sift_skill_slice"]["has_execution"]
+    sliced.write_text(json.dumps(second))
+    assert build_digest_from_opencode(sliced).evidence_metadata["opencode_skill_slice"]["has_execution"] is False
 
     assert any(b.get("tool_use_id") == "failed" and b["is_error"]
                for r in _records_from_opencode(path) for b in r["message"]["content"])
@@ -797,3 +805,21 @@ def test_v2_skill_anchor_and_result_roundtrip(tmp_path):
     assert block["name"] == "Skill" and block["input"]["skill"] == "docs"
     assert block["id"] == result["message"]["content"][0]["tool_use_id"] == "call_x1"
     assert result["message"]["content"][0]["content"] == "instructions"
+
+
+def test_skill_slice_without_anchor_id(tmp_path, monkeypatch):
+    from sift.audit import slice as slicer
+
+    path = tmp_path / "session.json"
+    message = {"info": {"role": "assistant"}, "parts": [
+        {"type": "tool", "tool": "skill", "state": {"input": {"name": "A"}, "status": "completed"}},
+        {"type": "tool", "tool": "bash", "state": {"status": "completed"}},
+    ]}
+    path.write_text(json.dumps({"info": {}, "messages": [message]}))
+    records = _records_from_opencode(path)
+    records[0]["message"]["content"][0].pop("id")
+    monkeypatch.setattr(slicer, "opencode_records", lambda session: records)
+    segment, = slicer.slice_opencode_by_skill(path, "A")
+    anchor = segment["info"]["_sift_skill_slice"]
+    assert anchor["call_id"] == ""
+    assert anchor["has_execution"] is True

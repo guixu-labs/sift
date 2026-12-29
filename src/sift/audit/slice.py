@@ -30,6 +30,7 @@ from sift.evals.opencode import (
     is_opencode_session,
     load_opencode_session,
     opencode_records,
+    skill_span_has_execution,
 )
 from sift.evals.transcript import stamp_turn_indices, summary_limit_for
 from sift.models import ToolCallRecord
@@ -383,8 +384,9 @@ def slice_opencode_by_skill(path: Path, target: str) -> list[dict]:
         indices = list(dict.fromkeys(record["_sift_message_index"] for record in span))
         anchor = {
             "name": target,
-            "call_id": span[0]["_sift_slice_anchor_id"],
+            "call_id": span[0].get("_sift_slice_anchor_id", ""),
             "message_indices": indices,
+            "has_execution": skill_span_has_execution(span),
         }
         slices.append({
             "info": {**session["info"], "_sift_skill_slice": anchor},
