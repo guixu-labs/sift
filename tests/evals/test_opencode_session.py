@@ -730,3 +730,135 @@ def test_load_v1_shape_passthrough_untouched():
     assert sess["info"]["agent"] == "log-error-analyzer"  # 原生 info.agent,非推导
     for m in sess["messages"]:
         assert "type" not in m  # 未被改写
+
+
+def test_skill_slices_group_parallel_calls_and_ignore_failed_loads(tmp_path):
+    from sift.audit.slice import slice_opencode_by_skill
+
+    def load(name, status="completed"):
+        return {"type": "tool", "tool": "skill", "state": {"input": {"name": name}, "status": status}}
+
+    path = tmp_path / "session.json"
+    parts = [
+        [{"type": "text", "text": "before"}],
+        [load("ns:A"), load("B")],
+        [load("C", "error") | {"callID": "failed"}],
+        [load("C", "running"), load("C", None), load("")],
+        [{"type": "tool", "tool": "bash", "state": {"status": "completed"}}],
+        [load("A"), {"type": "text", "text": "loading"}],
+        [load("D")],
+    ]
+    messages = [{"info": {"id": str(i), "role": "assistant", "agent": "executor"}, "parts": group}
+                for i, group in enumerate(parts)]
+    path.write_text(json.dumps({"info": {}, "messages": messages}))
+    first, second = slice_opencode_by_skill(path, "A")
+    other, = slice_opencode_by_skill(path, "B")
+    assert not slice_opencode_by_skill(path, "C")
+    assert [m["info"]["id"] for m in first["messages"]] == ["1", "2", "3", "4"]
+    assert other["messages"] == first["messages"]
+    assert [m["info"]["id"] for m in second["messages"]] == ["5"]
+    assert first["info"]["_sift_skill_slice"]["has_execution"] is True
+    assert second["info"]["_sift_skill_slice"]["message_indices"] == [5]
+    assert second["info"]["_sift_skill_slice"]["has_execution"] is False
+    ids = set()
+    for segment, name in [(first, "A"), (second, "A"), (other, "B")]:
+        sliced = tmp_path / "slice.json"
+        sliced.write_text(json.dumps(segment))
+        assert build_digest_from_opencode(sliced).skill_used == name
+        anchor = segment["info"]["_sift_skill_slice"]["call_id"]
+        assert anchor in {b.get("id") for b in _records_from_opencode(sliced)[0]["message"]["content"]}
+        ids.add(anchor)
+    assert len(ids) == 3
+
+    from sift.audit.rebuild import rebuild
+    from sift.errors import SiftError
+
+    assert rebuild(sliced)[2].skill_used == "B"
+    sliced.write_text(json.dumps(second))
+    with pytest.raises(SiftError, match="缺少后续执行证据"):
+        rebuild(sliced)
+
+    # Legacy slices lack the persisted decision and have local message indices.
+    del second["info"]["_sift_skill_slice"]["has_execution"]
+    sliced.write_text(json.dumps(second))
+    assert build_digest_from_opencode(sliced).evidence_metadata["opencode_skill_slice"]["has_execution"] is False
+
+    assert any(b.get("tool_use_id") == "failed" and b["is_error"]
+               for r in _records_from_opencode(path) for b in r["message"]["content"])
+
+
+def test_v2_skill_anchor_and_result_roundtrip(tmp_path):
+    from sift.audit.slice import slice_opencode_by_skill
+
+    message = _v2_export()["messages"][1]
+    tool = message["content"][1]
+    tool.update(name="skill", state={"input": {"name": "docs"}, "status": "completed",
+                                     "content": [{"type": "text", "text": "instructions"}]})
+    path = tmp_path / "v2.json"
+    path.write_text(json.dumps({"info": {}, "messages": [message]}))
+    segment, = slice_opencode_by_skill(path, "docs")
+    assert segment["info"]["_sift_skill_slice"]["call_id"] == "call_x1"
+    assert segment["messages"][0]["info"]["id"] == "m2"
+    path.write_text(json.dumps(segment))
+    call, result = _records_from_opencode(path)
+    block = call["message"]["content"][0]
+    assert block["name"] == "Skill" and block["input"]["skill"] == "docs"
+    assert block["id"] == result["message"]["content"][0]["tool_use_id"] == "call_x1"
+    assert result["message"]["content"][0]["content"] == "instructions"
+
+
+def test_skill_slice_without_anchor_id(tmp_path, monkeypatch):
+    from sift.audit import slice as slicer
+
+    path = tmp_path / "session.json"
+    message = {"info": {"role": "assistant"}, "parts": [
+        {"type": "tool", "tool": "skill", "state": {"input": {"name": "A"}, "status": "completed"}},
+        {"type": "tool", "tool": "bash", "state": {"status": "completed"}},
+    ]}
+    path.write_text(json.dumps({"info": {}, "messages": [message]}))
+    records = _records_from_opencode(path)
+    records[0]["message"]["content"][0].pop("id")
+    monkeypatch.setattr(slicer, "opencode_records", lambda session: records)
+    segment, = slicer.slice_opencode_by_skill(path, "A")
+    anchor = segment["info"]["_sift_skill_slice"]
+    assert anchor["call_id"] == ""
+    assert anchor["has_execution"] is True
+
+
+@pytest.mark.parametrize("role,text,expected", [
+    ("assistant", "好的，我来处理", False),
+    ("assistant", "无法完成", False),
+    ("user", "  ", False),
+    ("user", "请继续", True),
+])
+def test_skill_execution_requires_tool_or_user_turn(tmp_path, role, text, expected):
+    from sift.audit.slice import slice_opencode_by_skill
+
+    path = tmp_path / "session.json"
+    load = {"type": "tool", "tool": "skill", "state": {"input": {"name": "A"}, "status": "completed"}}
+    messages = [
+        {"info": {"role": "assistant"}, "parts": [load]},
+        {"info": {"role": role}, "parts": [{"type": "text", "text": text}]},
+    ]
+    path.write_text(json.dumps({"info": {}, "messages": messages}))
+    segment, = slice_opencode_by_skill(path, "A")
+    assert segment["info"]["_sift_skill_slice"]["has_execution"] is expected
+    # A previously saved slice may still count assistant text as execution.
+    segment["info"]["_sift_skill_slice"]["has_execution"] = True
+    path.write_text(json.dumps(segment))
+    assert build_digest_from_opencode(path).evidence_metadata["opencode_skill_slice"]["has_execution"] is expected
+
+
+def test_inactive_skills_excluded_from_audit_traces(tmp_path):
+    from sift.evals.opencode import build_subagent_tool_trace_opencode
+
+    path = tmp_path / "session.json"
+    parts = [
+        {"type": "tool", "tool": "skill", "state": {"input": {"name": name}, "status": status}}
+        for name, status in [("A", "error"), ("B", "running"), ("C", None), ("", "completed"), ("D", "completed")]
+    ]
+    parts[0]["state"]["error"] = "load failed"
+    message = {"info": {"role": "assistant", "agent": "worker"}, "parts": parts}
+    path.write_text(json.dumps({"info": {"agent": "root"}, "messages": [message]}))
+    for trace in (build_digest_from_opencode(path).tool_trace, build_subagent_tool_trace_opencode(path)):
+        assert [call.input["name"] for call in trace] == ["D"]

@@ -230,6 +230,7 @@ sift audit path/to/skill/ --transcript big-multi.jsonl --kind skill   # 多 skil
 sift audit path/to/test-runner/ --transcript session.json --kind agent # 审被 dispatch 的 subagent（给 agent 定义目录）
 sift audit path/to/orchestrator/ --transcript session.json --kind root # 审顶层主 agent / 编排者（workflow 级 SKILL.md）
 sift audit path/to/skill/ --transcript opencode-session.json          # opencode 跑出的 session
+sift audit path/to/skill/ --transcript opencode-session.json --kind skill  # 从成功加载该 skill 切到下一次成功加载前，同名角色用 --kind agent
 sift audit path/to/skill/ --db opencode.db                            # 直接给 opencode .db(自动 list/export/audit)
 ```
 

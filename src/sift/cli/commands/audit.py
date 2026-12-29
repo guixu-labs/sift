@@ -196,15 +196,11 @@ def _print_scope_hint(transcript: list[Path], name: str) -> None:
     → 误 FAIL)。检测到任一锚点就提示可带对应 ``--kind`` 精确收窄。
 
     **非阻断**:宽松模式是有意选项(尤其 skill 全 session 多落 N/A、误伤轻),提示只让用户知道有精确档,
-    不阻止继续。opencode transcript 跳过(单锚点 ``info.agent``,``--kind skill/agent`` 对它无意义)。
+    不阻止继续。
     """
     from sift.audit.slice import scope_signals
-    from sift.evals.opencode import is_opencode_session
 
-    cc_tps = [tp for tp in transcript if not is_opencode_session(tp)]
-    if not cc_tps:
-        return
-    signals = scope_signals(cc_tps, name)
+    signals = scope_signals(transcript, name)
     if not signals:
         return
     lines = []
@@ -260,8 +256,7 @@ _AUDIT_KIND_HELP = (
     "声明单元种类:切本 skill/agent 执行段(skill=按 Skill 调用切;agent=按 agent "
     "归属切;root=切顶层主 agent 作用域(cc parent_tool_use_id 为空 / opencode "
     "session.info.agent;target 名忽略))。不传=审整条 transcript。opencode "
-    "transcript 单锚点(info.agent),kind=skill/agent 对它无意义、照常按 agent "
-    "字段切"
+    "按成功加载的 skill 工具调用切 skill 段；同名 agent 请用 --kind agent。"
 )
 
 _AUDIT_DB_HELP = (
@@ -614,6 +609,8 @@ def _slice_audit_transcripts(scope: _AuditScope, transcript, out: Path, display_
             # 也为空);防御性文案,不引入行为变化。
             who = f"'{name}'" if kind != "root" else "主 agent 作用域"
             console.print((f"[red]Error:[/red] {who} 未在此 transcript 中以 --kind {kind} 锚点出现(无可对账段)"))
+            if kind == "skill":
+                console.print("请确认 skill 已成功加载。若要审计同名 agent，请用 --kind agent。")
             raise typer.Exit(code=2)
         slice_dir = out / "slices"
         slice_dir.mkdir(parents=True, exist_ok=True)
@@ -665,7 +662,7 @@ def _append_auxiliary_trace(aux_tool_traces, tp, _aux_by_tp, locate_turns):
 
 
 def _collect_audit_segments(transcript, kind, name):
-    from sift.audit.slice import slice_transcript
+    from sift.audit.slice import slice_opencode_by_skill, slice_transcript
     from sift.evals.opencode import (
         is_opencode_session,
         slice_opencode_by_agent,
@@ -674,10 +671,12 @@ def _collect_audit_segments(transcript, kind, name):
     segs: list[tuple[Path, int, int, object, bool]] = []
     for ti, tp in enumerate(transcript, 1):
         if is_opencode_session(tp):
-            # root:target 取 session.info.agent(opencode 无父子作用域,root 即主 agent);
-            # skill/agent:照旧按声明名(name)切。
-            target_agent = _opencode_scope_agent(kind, tp, name)
-            for i, seg in enumerate(slice_opencode_by_agent(tp, target_agent), 1):
+            if kind == "skill":
+                segments = slice_opencode_by_skill(tp, name)
+            else:
+                target_agent = _opencode_scope_agent(kind, tp, name)
+                segments = slice_opencode_by_agent(tp, target_agent)
+            for i, seg in enumerate(segments, 1):
                 segs.append((tp, ti, i, seg, True))
         else:
             for i, seg in enumerate(slice_transcript(tp, name, kind), 1):
@@ -920,10 +919,6 @@ def _prepare_audit_input(options: _AuditInputOptions, temporary: _AuditTemporary
 
     # --kind:切本声明单元被调用/被 dispatch 期间的段,每段写一个子段文件
     # (.jsonl=cc / .json=opencode),再喂 TranscriptAuditor(已支持多 transcript 聚合)。
-    # 分派:transcript **格式**选切片器——opencode(单锚点 info.agent,无 Skill tool_use)
-    # → slice_opencode_by_agent(kind=skill/agent 按声明名切;kind=root 取 session.info.agent);
-    #   cc/structured(三锚点)→ slice_transcript(kind 选 root/skill/agent 锚点,不并集)。
-    # 文件名带 transcript 级序号 ti:多个 --transcript 可能同名 stem,仅靠内层 i 会碰撞 → 后者覆盖前者。
     transcript, display_names, aux_tool_traces = _slice_audit_transcripts(
         _AuditScope(kind, name, locate_turns), transcript, out, display_names
     )

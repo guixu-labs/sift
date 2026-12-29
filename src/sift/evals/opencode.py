@@ -14,8 +14,7 @@ Read/Write/Edit/MultiEdit 重建 + demoted/unreconstructed 推导自动获得,�
 ``test_cc_opencode_digest_symmetric``)。parts 嵌在 message → 单趟,不用像 cc 那样按
 tool_use_id 两趟关联(更简单)。
 
-``skill_used`` 取 ``info.agent``:opencode session 无 ``Skill`` tool_use(skill 在
-``info.agent``),共享重建器只从 ``Skill`` tool_use 抽 → 抽不到 → ``build_digest_from_opencode`` 补回。
+显式 skill 切片以调用锚点为准，其余会话沿用 info.agent。
 """
 
 from __future__ import annotations
@@ -132,7 +131,7 @@ def _normalize_opencode_v2_message(m: dict) -> dict | None:
             except json.JSONDecodeError:
                 pass
         parts = [{"type": "text", "text": text}] if text else []
-        return {"info": {"role": "user", "time": m.get("time") or {}}, "parts": parts}
+        return {"info": {"id": m.get("id"), "role": "user", "time": m.get("time") or {}}, "parts": parts}
     if typ == "assistant":
         parts: list[dict] = []
         for c in m.get("content") or []:
@@ -153,14 +152,32 @@ def _normalize_opencode_v2_message(m: dict) -> dict | None:
                     {
                         "type": "tool",
                         "tool": c.get("name") or "",
-                        "state": {"input": state.get("input") or {}, "output": output},
+                        "callID": c.get("callID") or c.get("id"),
+                        "state": {
+                            "status": state.get("status"),
+                            "error": state.get("error"),
+                            "input": state.get("input") or {},
+                            "output": output,
+                        },
                     }
                 )
         return {
-            "info": {"role": "assistant", "agent": m.get("agent"), "time": m.get("time") or {}},
+            "info": {"id": m.get("id"), "role": "assistant", "agent": m.get("agent"), "time": m.get("time") or {}},
             "parts": parts,
         }
     return None
+
+
+def skill_span_has_execution(span: list[dict]) -> bool:
+    """Count non-Skill tools or a real user reply, never synthetic tool results."""
+    for record in span:
+        message = record["message"]
+        for block in message["content"]:
+            if message["role"] == "assistant" and block["type"] == "tool_use" and block["name"] != "Skill":
+                return True
+            if message["role"] == "user" and block["type"] == "text" and block["text"].strip():
+                return True
+    return False
 
 
 def build_digest_from_opencode(path: Path, root: str | None = None, *, locate_turns: bool = False) -> SessionDigest:
@@ -170,15 +187,20 @@ def build_digest_from_opencode(path: Path, root: str | None = None, *, locate_tu
     共享重建器 ``_digest_from_records`` 走 cc 同款重建(read XML 包裹/行号清洗由重建器统一做)。
     Read/Write/Edit/MultiEdit 重建、demoted/unreconstructed 推导都自动获得(opencode 侧零重复实现)。
 
-    ``skill_used`` 取 ``info.agent``:opencode session 无 ``Skill`` tool_use(它的 skill 在
-    ``info.agent``),共享重建器只从 ``Skill`` tool_use 抽 → 抽不到 → 这里补回。
+    skill 切片保留真实 agent，另以当前调用标记区分同一条消息中并列加载的技能。
     ``locate_turns`` 透传重建器(控 ``[T{idx}] `` 前缀与 ``ToolCallRecord.turn``,默认关)。
     """
     sess = load_opencode_session(path)
-    d = _digest_from_records(_records_from_opencode(path), root, locate_turns=locate_turns)
-    agent = (sess.get("info") or {}).get("agent")
-    if agent:
-        d.skill_used = agent
+    records = opencode_records(sess, include_inactive=False)
+    d = _digest_from_records(records, root, locate_turns=locate_turns)
+    info = sess["info"]
+    anchor = info.get("_sift_skill_slice")
+    if isinstance(anchor, dict) and anchor.get("name"):
+        d.skill_used = anchor["name"]
+        # Recheck saved slices whose old decision may count assistant text.
+        d.evidence_metadata["opencode_skill_slice"] = {**anchor, "has_execution": skill_span_has_execution(records)}
+    elif info.get("agent"):
+        d.skill_used = info["agent"]
     return d
 
 
@@ -194,6 +216,7 @@ def slice_opencode_by_agent(path: Path, target_agent: str) -> list[dict]:
     """
     sess = load_opencode_session(path)
     info_meta = dict(sess["info"])
+    info_meta.pop("_sift_skill_slice", None)
     msgs = sess["messages"]
 
     segments: list[dict] = []
@@ -252,13 +275,14 @@ def _records_from_opencode(path: Path) -> list[dict]:
     后果:opencode-sliced audit 的 turn_refs 为**段内 local**(v1 已知限制,见
     ``docs/superpowers/specs/2026-07-28-turn-refs-design.md`` 范围外节)。
     """
-    sess = load_opencode_session(path)
+    return opencode_records(load_opencode_session(path))
+
+
+def opencode_records(sess: dict, *, include_inactive: bool = True) -> list[dict]:
+    """Keep the source message index on both the call and its synthetic result."""
     out: list[dict] = []
-    counter = 0
-    for m in sess["messages"]:
-        counter = _append_opencode_message(m, out, counter)
-    # 重建 dict 后 stamp:按 out 位置赋全局 _turn_index(与 cc/structured 同款 position 语义;
-    # 在重建之后 stamp,新建的 dict 直接被标、无字段丢失风险——L157 重建不必显式拷字段)。
+    for index, message in enumerate(sess["messages"]):
+        _append_opencode_message(message, out, index, sess["info"].get("id"), include_inactive=include_inactive)
     stamp_turn_indices(out)
     return out
 
@@ -286,16 +310,15 @@ def build_subagent_tool_trace_opencode(transcript_path: Path) -> list[ToolCallRe
     if not main_agent:
         return []
     trace: list[ToolCallRecord] = []
-    for m in sess.get("messages") or []:
-        agent = (m.get("info") or {}).get("agent")
+    for record in opencode_records(sess, include_inactive=False):
+        agent = record.get("agent")
         if not agent or agent == main_agent:
             continue
-        for p in m.get("parts") or []:
-            if p.get("type") != "tool":
+        for block in record["message"]["content"]:
+            if block["type"] != "tool_use":
                 continue
-            state = p.get("state") or {}
-            name = _norm_tool((p.get("tool") or "").lower() or "")
-            inp = _map_opencode_input(name, state.get("input") or {})
+            name = block["name"]
+            inp = block["input"]
             trace.append(
                 ToolCallRecord(
                     name=name,
@@ -308,27 +331,52 @@ def build_subagent_tool_trace_opencode(transcript_path: Path) -> list[ToolCallRe
     return trace
 
 
-def _append_opencode_message(m, out, counter):
-    role = (m.get("info") or {}).get("role") or "assistant"
+def _append_opencode_message(
+    m: dict, out: list[dict], index: int, session_id: str | None, *, include_inactive: bool
+) -> None:
+    info = m.get("info") or {}
+    source = {
+        "_sift_message_index": index,
+        "agent": info.get("agent"),
+        "native_session_id": session_id,
+        "parent_tool_use_id": None,
+    }
     blocks: list[dict] = []
-    results: list[tuple[str, str]] = []
-    for p in m.get("parts") or []:
-        if p.get("type") == "text":
-            t = p.get("text", "")
-            if t:
-                blocks.append({"type": "text", "text": t})
-        elif p.get("type") == "tool":
-            counter += 1
-            tid = f"tu_{counter}"
-            state = p.get("state") or {}
-            inp = state.get("input") or {}
-            name = _norm_tool((p.get("tool") or "").lower() or "")
-            out_text = state.get("output") or ""  # 原样;read 的 XML 包裹/行号清洗归共享重建器
-            blocks.append({"type": "tool_use", "id": tid, "name": name, "input": _map_opencode_input(name, inp)})
-            results.append((tid, out_text))
-    out.append({"message": {"role": role, "content": blocks}, "parent_tool_use_id": None})
-    if not (results):
-        return counter
-    rblocks = [{"type": "tool_result", "tool_use_id": tid, "content": r} for tid, r in results]
-    out.append({"message": {"role": "user", "content": rblocks}, "parent_tool_use_id": None})
-    return counter
+    results: list[dict] = []
+    for pos, part in enumerate(m.get("parts") or []):
+        if part.get("type") == "text" and part.get("text"):
+            blocks.append({"type": "text", "text": part["text"]})
+        if part.get("type") != "tool":
+            continue
+        # Persist fallback IDs in the normalized session so slicing cannot renumber calls.
+        tid = part.get("callID") or part.get("id") or f"sift:{index}:{pos}"
+        part["callID"] = tid
+        state = part["state"] if isinstance(part.get("state"), dict) else {}
+        inp = state.get("input")
+        name = _norm_tool((part.get("tool") or "").lower())
+        mapped = _map_opencode_input(name, inp if isinstance(inp, dict) else {})
+        block = {"type": "tool_use", "id": tid, "name": name, "input": mapped}
+        status = state.get("status")
+        if name == "Skill":
+            skill = mapped.get("name") or mapped.get("skill")
+            if status == "completed" and isinstance(skill, str) and skill.strip():
+                mapped["skill"] = skill.strip()
+            else:
+                # Keep both halves for slice diagnostics, omit both from audit evidence.
+                if not include_inactive:
+                    continue
+                block["_sift_inactive_skill"] = (
+                    "missing_name" if status == "completed" else status or "missing_status"
+                )
+        blocks.append(block)
+        result = {
+            "type": "tool_result",
+            "tool_use_id": tid,
+            "content": state.get("output") or state.get("error") or "",
+        }
+        if status == "error":
+            result["is_error"] = True
+        results.append(result)
+    out.append({**source, "message": {"role": info.get("role") or "assistant", "content": blocks}})
+    if results:
+        out.append({**source, "message": {"role": "user", "content": results}})
