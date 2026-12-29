@@ -730,3 +730,70 @@ def test_load_v1_shape_passthrough_untouched():
     assert sess["info"]["agent"] == "log-error-analyzer"  # 原生 info.agent,非推导
     for m in sess["messages"]:
         assert "type" not in m  # 未被改写
+
+
+def test_skill_slices_group_parallel_calls_and_ignore_failed_loads(tmp_path):
+    from sift.audit.slice import slice_opencode_by_skill
+
+    def load(name, status="completed"):
+        return {"type": "tool", "tool": "skill", "state": {"input": {"name": name}, "status": status}}
+
+    path = tmp_path / "session.json"
+    parts = [
+        [{"type": "text", "text": "before"}],
+        [load("ns:A"), load("B")],
+        [load("C", "error") | {"callID": "failed"}],
+        [load("C", "running"), load("C", None), load("")],
+        [{"type": "text", "text": "shared"}],
+        [load("A")],
+        [load("D")],
+    ]
+    messages = [{"info": {"id": str(i), "role": "assistant", "agent": "executor"}, "parts": group}
+                for i, group in enumerate(parts)]
+    path.write_text(json.dumps({"info": {}, "messages": messages}))
+    first, second = slice_opencode_by_skill(path, "A")
+    other, = slice_opencode_by_skill(path, "B")
+    assert not slice_opencode_by_skill(path, "C")
+    assert [m["info"]["id"] for m in first["messages"]] == ["1", "2", "3", "4"]
+    assert other["messages"] == first["messages"]
+    assert [m["info"]["id"] for m in second["messages"]] == ["5"]
+    ids = set()
+    for segment, name in [(first, "A"), (second, "A"), (other, "B")]:
+        sliced = tmp_path / "slice.json"
+        sliced.write_text(json.dumps(segment))
+        assert build_digest_from_opencode(sliced).skill_used == name
+        anchor = segment["info"]["_sift_skill_slice"]["call_id"]
+        assert anchor in {b.get("id") for b in _records_from_opencode(sliced)[0]["message"]["content"]}
+        ids.add(anchor)
+    assert len(ids) == 3
+
+    from sift.audit.rebuild import rebuild
+    from sift.errors import SiftError
+
+    assert rebuild(sliced)[2].skill_used == "B"
+    sliced.write_text(json.dumps(second))
+    with pytest.raises(SiftError, match="缺少后续执行证据"):
+        rebuild(sliced)
+
+    assert any(b.get("tool_use_id") == "failed" and b["is_error"]
+               for r in _records_from_opencode(path) for b in r["message"]["content"])
+
+
+def test_v2_skill_anchor_and_result_roundtrip(tmp_path):
+    from sift.audit.slice import slice_opencode_by_skill
+
+    message = _v2_export()["messages"][1]
+    tool = message["content"][1]
+    tool.update(name="skill", state={"input": {"name": "docs"}, "status": "completed",
+                                     "content": [{"type": "text", "text": "instructions"}]})
+    path = tmp_path / "v2.json"
+    path.write_text(json.dumps({"info": {}, "messages": [message]}))
+    segment, = slice_opencode_by_skill(path, "docs")
+    assert segment["info"]["_sift_skill_slice"]["call_id"] == "call_x1"
+    assert segment["messages"][0]["info"]["id"] == "m2"
+    path.write_text(json.dumps(segment))
+    call, result = _records_from_opencode(path)
+    block = call["message"]["content"][0]
+    assert block["name"] == "Skill" and block["input"]["skill"] == "docs"
+    assert block["id"] == result["message"]["content"][0]["tool_use_id"] == "call_x1"
+    assert result["message"]["content"][0]["content"] == "instructions"

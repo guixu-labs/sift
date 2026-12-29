@@ -1655,7 +1655,7 @@ sift audit path/to/decl/ --transcript opencode-session.json                   # 
 - **默认（不带 `--kind`）= 宽松全 session 模式**：拿**整条 transcript** 对声明 body 对账、不切分——**skill / agent / root 三者共同默认**（不是 skill 专属捷径）。整段当一个袋子判，别单元的行为会混进报告：skill 指令多「做事方式」类、不活跃段多落 N/A（误伤轻），故 skill 宽松模式常可接受；但 agent / root 的角色专属 / 编排指令会扣到不相干 record 上（agent 尤甚 → 误 FAIL）。
 - **`--kind skill/agent/root` = 精确收窄**：切到声明单元的真实执行作用域再对账——三种锚点各切各的、**不并集**（skill 按 `Skill` 调用、agent 按 `agent` 归属、root 按主作用域）。该单元没以所选锚点在 transcript 出现 → exit 2（不静默跑空）。
 
-**对称提示**：不带 `--kind` 但 transcript 含可收窄锚点（本 skill 被调用 / `agent==name` 段 / 子 agent 作用域）时，audit 打黄字提示可加哪个 `--kind`（skill/agent/root 一视同仁、**非阻断**——宽松模式照跑）。opencode 单锚点（无 `Skill` tool_use），`--kind skill/agent` 的区分对它无意义、照按 per-message `agent` 字段切；提示也只对 cc / structured transcript 触发。
+**对称提示**：不带 `--kind` 但 transcript 含可收窄锚点（本 skill 被调用 / `agent==name` 段 / 子 agent 作用域）时，audit 打黄字提示可加哪个 `--kind`（skill/agent/root 一视同仁、**非阻断**——宽松模式照跑）。OpenCode 也会提示匹配的 skill 和 agent。
 
 三种作用域各成一节（平权，`--kind` 三选一）：**审 skill → §13.2**；**审 agent → §13.3**；**审 root → §13.4**。
 
@@ -1691,7 +1691,7 @@ sift audit path/to/test-runner/ --transcript session.json --kind agent   # 审�
 
 现成示例：`fixtures/example-agents/`（test-runner / lint-reviewer，合成违规 transcript + 期望该抓的违规逐条列明），见 [example-agents/README.md](../fixtures/example-agents/README.md)。
 
-> opencode transcript 单锚点（无 `Skill` tool_use），`--kind skill/agent` 的区分对它无意义、照常按 per-message `agent` 字段切——cc 的 skill/agent 双锚点区分只对 cc / structured transcript 有意义（`--kind root` 在 opencode 取 `session.info.agent`）。
+> OpenCode 的 `--kind skill` 按成功加载的 `skill` 工具调用切片（`state.status=completed`，名称取 `input.name` 或 `input.skill`）。每段从加载消息开始，到下一条成功加载任意 skill 的消息之前或会话结束。同一消息并列加载的 skill 共享后续证据，分别保留调用 ID。失败、未完成或缺少状态的调用不会起段。仅有加载、缺少执行证据时跳过判定并提示。仅有同名角色的历史会话请用 `--kind agent`，按连续同 agent 的消息切片。
 
 ### 13.4 审 root（`--kind root`）：对账顶层主 agent / 编排者
 
@@ -1827,7 +1827,7 @@ tool_use / tool_result         {info, messages, parts}          {role, tool_call
                                  ▼
                           SessionDigest
                                  │
-                                 ▼   ← opencode 特例：skill_used 从 info.agent 补回
+                                 ▼   ← OpenCode 切片用目标 skill，其余沿用 info.agent
                                      （它没 Skill tool_use，重建器抽不到 → opencode 侧补）
                                  │
                                  ▼
@@ -1848,13 +1848,13 @@ opencode 的转换器（`_records_from_opencode`）做三件事抹平格式差�
 |---|---|
 | 工具名小写 `read`/`write`/`edit` | 归一大写 `Read`/`Write`/`Edit`（`_norm_tool`，共享映射表）|
 | 字段 camelCase `filePath`/`oldString`/`newString`/`replaceAll` | 映回 snake_case `file_path`/`old_string`/...（`_map_opencode_input`）|
-| tool 的 input+output 同在一个 part | 拆成 tool_use 块 + 尾随 tool_result 块，合成 tool_use_id（凑成 cc 的两趟关联形态）|
+| tool 的 input+output 同在一个 part | 拆成 tool_use 块 + 尾随 tool_result 块，优先保留调用 ID，缺失时按消息和 part 序号生成|
 
 **read 输出的清洗不归转换器、归共享重建器**：真 opencode 导出 / 库里 read 存成 `<path>…</path>\n<type>file</type>\n<content>\nN: line…</content>`（带 XML 包裹 + `N: ` 冒号行号），不剥会污染 `input_files` 内容、还会让多行 edit 的 `old_string` 匹配不上而误判不可重建。这步清洗（`_digest_from_records` 里的 `_clean_read_result`）按输出**以 `<path>` 起手** + `<content>` 包裹触发（opencode read 恒以 `<path>` 起手、cc 恒以 `\d+\t` 起手，首字符就分化，比「含某字面」稳、假阳趋近零，且不绑 `<type>` 值）——**三种来源都走同一个**，所以结构化输入（观测平台 / 自建 harness 等）直喂这种 opencode 形 read 也自动洗净；cc / 裸内容（不以 `<path>` 起手）只剥自己的 `\d+\t` 行号，正文里合法的 `N: ` 文本、乃至含 `<content>`/`<path>` 字面的文件正文都不误伤。
 
-抹平之后，Read/Write/Edit/MultiEdit 重建 + demoted/unreconstructed 推导（含上面的 read 清洗）对三种来源完全一致。**一个例外**：opencode session 没有 `Skill` tool_use（它的 skill 标识在 `info.agent`），所以 `skill_used` 由 opencode 侧从 `info.agent` 补回（重建器只从 `Skill` tool_use 抽，抽不到）。
+抹平之后，Read/Write/Edit/MultiEdit 重建 + demoted/unreconstructed 推导（含上面的 read 清洗）对三种来源完全一致。OpenCode 的 skill 切片用加载调用确定 `skill_used`，保留真实 `info.agent`。其他模式仍沿用 `info.agent`。
 
-**多单元切分（`--kind`）**也在归一之后口径统一：cc 按 `Skill` tool_use / `agent` 归属 / 主作用域切（skill/agent/root 三锚点），opencode 按 per-message `agent` 切连续段（扁平，在转换前切原始 session）。切完每段各自重建 → 各自对账。
+**多单元切分（`--kind`）**也在归一之后口径统一：cc 按 `Skill` tool_use / `agent` 归属 / 主作用域切（skill/agent/root 三锚点），OpenCode 的 skill 复用相同的调用边界，agent 和 root 按消息的 `agent` 切连续段。切完每段各自重建 → 各自对账。
 
 > **对 audit 判定无影响**：重建出的 `produced_files`/`input_files` 内容、`unreconstructed` 这些字段，audit 其实**不读**——audit 只读 `tool_trace`（程序匹配：工具名/路径/参数都大小写不敏感）+ `transcript_text`（LLM 语义判）+ `user_turns`（场景）。所以 opencode 接到共享路之后 digest 更完整（edit 过的文件也重建、内容干净、不可重建的会告警），但 audit 的 verdict 不受影响——变的是 digest 的「保真度」，不是判定结果。
 

@@ -13,9 +13,7 @@
 两份不同声明正文(dual-nature,如 cannbot 的 st-verifier——同名 skill 是参考材料、agent 是角色声明)。
 并集会把 agent 的执行段塞进 skill 正文的对账 → 对象错位。kind 让调用方明确审的是哪一面,各切各的。
 
-opencode session **不走本模块**(它无 Skill tool_use、单锚点 info.agent),见
-``evals/opencode.py`` 的 ``slice_opencode_by_agent``——opencode 上 skill/agent 都按 agent 字段切,
-kind 对它无意义(CLI 的 ``--kind`` 对 opencode transcript 是 no-op,照常按 agent 字段切)。
+OpenCode skill 使用相同的调用边界，agent/root 仍按连续的消息 agent 切分。
 
 判定层(rebuild/judge/aggregate)不 import 本模块——本模块只产 record 段列表。
 """
@@ -24,9 +22,15 @@ from __future__ import annotations
 
 import json
 import logging
+from collections import Counter
 from pathlib import Path
 
-from sift.evals.opencode import build_subagent_tool_trace_opencode, is_opencode_session
+from sift.evals.opencode import (
+    build_subagent_tool_trace_opencode,
+    is_opencode_session,
+    load_opencode_session,
+    opencode_records,
+)
 from sift.evals.transcript import stamp_turn_indices, summary_limit_for
 from sift.models import ToolCallRecord
 
@@ -59,6 +63,8 @@ def _skill_calls_of(rec: dict) -> list[tuple[str, str]]:
     found: list[tuple[str, str]] = []
     for b in _content_blocks(rec):
         if not (isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "Skill"):
+            continue
+        if b.get("_sift_inactive_skill"):
             continue
         full = (b.get("input") or {}).get("skill") or ""
         if full:
@@ -125,11 +131,10 @@ def invoked_agents(transcript_path: Path) -> list[str]:
 
 
 def scope_signals(transcript_paths: list[Path], name: str) -> set[str]:
-    """扫 cc/structured transcript(非 opencode),返回可收窄的作用域锚点集合。
+    """扫 transcript,返回可收窄的作用域锚点集合。
 
     供 audit CLI 在 ``--kind`` 未指定时**对称**提示:transcript 里有哪些可切的锚点,
-    让用户知道带 ``--kind`` 能精确收窄(skill/agent/root 三者一视同仁)。opencode 不走本模块
-    ——单锚点 ``info.agent``、无父子作用域,``--kind skill/agent`` 对它无意义、照按 agent 字段切。
+    让用户知道带 ``--kind`` 能精确收窄(skill/agent/root 三者一视同仁)。
 
     - ``"skill"``:有 Skill tool_use 且其名(剥命名空间后)== name(--kind skill 会切到它的活跃段)
     - ``"agent"``:有 ``record.agent == name`` 的段(--kind agent 切被 dispatch 的该 agent 执行段)
@@ -142,7 +147,10 @@ def scope_signals(transcript_paths: list[Path], name: str) -> set[str]:
     signals: set[str] = set()
     for tp in transcript_paths:
         try:
-            records = _records(tp)
+            if is_opencode_session(tp):
+                records = opencode_records(load_opencode_session(tp))
+            else:
+                records = _records(tp)
         except OSError:
             logging.getLogger(__name__).debug("Optional operation failed; continuing with fallback", exc_info=True)
             continue
@@ -355,7 +363,38 @@ def slice_transcript(transcript_path: Path, target: str, kind: str) -> list[list
     target 从未以所选锚点出现 → 返回 [](root 不按 target 切、作用域通常非空;全子 agent session 时
     _slice_root 亦返 [],见上)。
     """
-    records = _records(transcript_path)
+    return slice_records(_records(transcript_path), target, kind)
+
+
+def slice_opencode_by_skill(path: Path, target: str) -> list[dict]:
+    """Project shared skill spans back to native messages, once per call."""
+    session = load_opencode_session(path)
+    records = opencode_records(session)
+    skipped = Counter(
+        str(block["_sift_inactive_skill"])
+        for record in records
+        for block in record["message"]["content"]
+        if "_sift_inactive_skill" in block
+    )
+    if skipped:
+        logging.getLogger(__name__).warning("OpenCode 未激活的 skill 调用 %s: %s", path.name, dict(skipped))
+    slices = []
+    for span in slice_records(records, target, "skill"):
+        indices = list(dict.fromkeys(record["_sift_message_index"] for record in span))
+        anchor = {
+            "name": target,
+            "call_id": span[0]["_sift_slice_anchor_id"],
+            "message_indices": indices,
+        }
+        slices.append({
+            "info": {**session["info"], "_sift_skill_slice": anchor},
+            "messages": [session["messages"][i] for i in indices],
+        })
+    return slices
+
+
+def slice_records(records: list[dict], target: str, kind: str) -> list[list[dict]]:
+    """Slice canonical records without a file-format round trip."""
     if not records:
         return []
     if kind == "root":

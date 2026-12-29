@@ -51,6 +51,8 @@ def rebuild(
         digest = build_digest_from_dsh(transcript_path, locate_turns=locate_turns)
     elif is_opencode_session(transcript_path):
         digest = build_digest_from_opencode(transcript_path, locate_turns=locate_turns)
+        if digest.evidence_metadata.get("opencode_skill_slice", {}).get("has_execution") is False:
+            raise SiftError("只观察到 skill 加载，缺少后续执行证据，跳过此段判定")
     else:
         digest = build_digest(transcript_path, locate_turns=locate_turns)
 

@@ -788,7 +788,8 @@ class _DigestCollection:
                     result_len=len(_result),
                 )
             )
-        self.reconstruction.apply(name, inp, self.id2result.get(tid, ""))
+        if not b.get("_sift_inactive_skill"):
+            self.reconstruction.apply(name, inp, self.id2result.get(tid, ""))
 
 
 def _build_tool_call(
@@ -815,7 +816,7 @@ def _build_tool_call(
             input_summary=json.dumps(b.get("input") or {}, ensure_ascii=False)[: summary_limit_for(name)],
             input=inp or None,
             turn=turn_idx if locate_turns else None,
-            tool_use_id=str(tid) if structured_v2 and tid else None,
+            tool_use_id=str(tid) if tid and (structured_v2 or "_sift_message_index" in rec) else None,
             **_tool_call_evidence(event),
             timestamp=b.get("_sift_timestamp"),
             record_timestamp=rec.get("timestamp"),
