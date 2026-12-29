@@ -169,17 +169,15 @@ def _normalize_opencode_v2_message(m: dict) -> dict | None:
 
 
 def skill_span_has_execution(span: list[dict]) -> bool:
-    """A Skill span starts at its load. Count other tools or later assistant text."""
-    if not span:
-        return False
-    load_index = span[0]["_sift_message_index"]
-    return any(
-        (block["type"] == "tool_use" and block["name"] != "Skill")
-        or (record["_sift_message_index"] > load_index and block["type"] == "text" and block["text"].strip())
-        for record in span
-        if record["message"]["role"] == "assistant"
-        for block in record["message"]["content"]
-    )
+    """Count non-Skill tools or a real user reply, never synthetic tool results."""
+    for record in span:
+        message = record["message"]
+        for block in message["content"]:
+            if message["role"] == "assistant" and block["type"] == "tool_use" and block["name"] != "Skill":
+                return True
+            if message["role"] == "user" and block["type"] == "text" and block["text"].strip():
+                return True
+    return False
 
 
 def build_digest_from_opencode(path: Path, root: str | None = None, *, locate_turns: bool = False) -> SessionDigest:
@@ -193,16 +191,14 @@ def build_digest_from_opencode(path: Path, root: str | None = None, *, locate_tu
     ``locate_turns`` 透传重建器(控 ``[T{idx}] `` 前缀与 ``ToolCallRecord.turn``,默认关)。
     """
     sess = load_opencode_session(path)
-    records = opencode_records(sess)
+    records = opencode_records(sess, include_inactive=False)
     d = _digest_from_records(records, root, locate_turns=locate_turns)
     info = sess["info"]
     anchor = info.get("_sift_skill_slice")
     if isinstance(anchor, dict) and anchor.get("name"):
         d.skill_used = anchor["name"]
-        # Older slices did not persist the decision. Use only slice-local indices for those.
-        if "has_execution" not in anchor:
-            anchor = {**anchor, "has_execution": skill_span_has_execution(records)}
-        d.evidence_metadata["opencode_skill_slice"] = anchor
+        # Recheck saved slices whose old decision may count assistant text.
+        d.evidence_metadata["opencode_skill_slice"] = {**anchor, "has_execution": skill_span_has_execution(records)}
     elif info.get("agent"):
         d.skill_used = info["agent"]
     return d
@@ -282,11 +278,11 @@ def _records_from_opencode(path: Path) -> list[dict]:
     return opencode_records(load_opencode_session(path))
 
 
-def opencode_records(sess: dict) -> list[dict]:
+def opencode_records(sess: dict, *, include_inactive: bool = True) -> list[dict]:
     """Keep the source message index on both the call and its synthetic result."""
     out: list[dict] = []
     for index, message in enumerate(sess["messages"]):
-        _append_opencode_message(message, out, index, sess["info"].get("id"))
+        _append_opencode_message(message, out, index, sess["info"].get("id"), include_inactive=include_inactive)
     stamp_turn_indices(out)
     return out
 
@@ -314,16 +310,15 @@ def build_subagent_tool_trace_opencode(transcript_path: Path) -> list[ToolCallRe
     if not main_agent:
         return []
     trace: list[ToolCallRecord] = []
-    for m in sess.get("messages") or []:
-        agent = (m.get("info") or {}).get("agent")
+    for record in opencode_records(sess, include_inactive=False):
+        agent = record.get("agent")
         if not agent or agent == main_agent:
             continue
-        for p in m.get("parts") or []:
-            if p.get("type") != "tool":
+        for block in record["message"]["content"]:
+            if block["type"] != "tool_use":
                 continue
-            state = p.get("state") or {}
-            name = _norm_tool((p.get("tool") or "").lower() or "")
-            inp = _map_opencode_input(name, state.get("input") or {})
+            name = block["name"]
+            inp = block["input"]
             trace.append(
                 ToolCallRecord(
                     name=name,
@@ -336,7 +331,9 @@ def build_subagent_tool_trace_opencode(transcript_path: Path) -> list[ToolCallRe
     return trace
 
 
-def _append_opencode_message(m: dict, out: list[dict], index: int, session_id: str | None) -> None:
+def _append_opencode_message(
+    m: dict, out: list[dict], index: int, session_id: str | None, *, include_inactive: bool
+) -> None:
     info = m.get("info") or {}
     source = {
         "_sift_message_index": index,
@@ -365,7 +362,9 @@ def _append_opencode_message(m: dict, out: list[dict], index: int, session_id: s
             if status == "completed" and isinstance(skill, str) and skill.strip():
                 mapped["skill"] = skill.strip()
             else:
-                # Keep unsuccessful attempts in the trace without opening a new scope.
+                # Keep both halves for slice diagnostics, omit both from audit evidence.
+                if not include_inactive:
+                    continue
                 block["_sift_inactive_skill"] = (
                     "missing_name" if status == "completed" else status or "missing_status"
                 )
