@@ -68,10 +68,16 @@ def load_opencode_session(path: Path) -> dict:
     message 同 agent,task 子代理只占少数,众数即主)。
     """
     data = json.loads(path.read_text(encoding="utf-8"))
+    return normalize_opencode_session(data)
+
+
+def normalize_opencode_session(data: dict, *, ordered: bool = False, keep_context: bool = False) -> dict:
+    """Normalize an in-memory export without altering caller-owned messages."""
     msgs = [
         norm
         for norm in (
-            _normalize_opencode_v2_message(m) for m in (data.get("messages") or []) if isinstance(m, dict)
+            _normalize_opencode_v2_message(m, keep_context=keep_context)
+            for m in (data.get("messages") or []) if isinstance(m, dict)
         )
         if norm is not None
     ]
@@ -84,7 +90,8 @@ def load_opencode_session(path: Path) -> dict:
                 counts[agent] = counts.get(agent, 0) + 1
         if counts:
             info["agent"] = max(counts, key=counts.get)
-    msgs.sort(key=lambda m: ((m.get("info") or {}).get("time") or {}).get("created", 0))
+    if not ordered:
+        msgs.sort(key=lambda m: ((m.get("info") or {}).get("time") or {}).get("created", 0))
 
     # 2.x user 消息无 agent 字段(export 实测:user 顶层只有 files/id/text/time/type),
     # 但 agent/root 切片按 ``info.agent`` 过滤 → 用户请求会被整段丢掉(切片只剩
@@ -103,7 +110,7 @@ def load_opencode_session(path: Path) -> dict:
     return {"info": info, "messages": msgs}
 
 
-def _normalize_opencode_v2_message(m: dict) -> dict | None:
+def _normalize_opencode_v2_message(m: dict, *, keep_context: bool = False) -> dict | None:
     """2.x export 单条消息 → 1.x 形状(``{info: {role, agent, time}, parts}``)。
 
     - 1.x 形状(带 ``info``)原样透传,幂等;``idle``(2.x 新增的会话状态消息,无内容)
@@ -114,8 +121,13 @@ def _normalize_opencode_v2_message(m: dict) -> dict | None:
       ``state.content[].text`` → 1.x 的 ``state.output`` 字符串(多段按 ``\\n`` 连)。
     """
     if "info" in m:
-        return m
+        return {**m, "info": dict(m["info"]), "parts": [dict(p) for p in m.get("parts") or []]}
     typ = m.get("type")
+    if keep_context and typ in {"system", "synthetic", "skill", "compaction"}:
+        # Keep context distinct from real user replies and explicit tool calls.
+        text = m.get("summary" if typ == "compaction" else "text")
+        info = {"role": typ, "id": m.get("id"), "time": m.get("time")}
+        return {"info": info, "parts": [{"type": "text", "text": text}] if text else []}
     if typ == "user":
         text = m.get("text") or ""
         # opencode 2.x 实测怪癖:user text 被双重 JSON 编码 —— 字段值是 ``json.dumps``
@@ -241,6 +253,15 @@ def slice_opencode_by_agent(path: Path, target_agent: str) -> list[dict]:
     return segments
 
 
+def skill_input_name(args: dict) -> str:
+    """Only input fields can name a Skill. The enclosing tool ID identifies the call."""
+    for key in ("skill", "skill_name", "name", "id"):
+        value = args.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
 def _map_opencode_input(name: str, inp: dict) -> dict:
     """opencode camelCase → cc snake_case(文件操作工具)。其余原样。"""
     if name not in {"Read", "Write", "Edit"}:
@@ -278,11 +299,14 @@ def _records_from_opencode(path: Path) -> list[dict]:
     return opencode_records(load_opencode_session(path))
 
 
-def opencode_records(sess: dict, *, include_inactive: bool = True) -> list[dict]:
+def opencode_records(sess: dict, *, include_inactive: bool = True, locations: bool = False) -> list[dict]:
     """Keep the source message index on both the call and its synthetic result."""
     out: list[dict] = []
     for index, message in enumerate(sess["messages"]):
-        _append_opencode_message(message, out, index, sess["info"].get("id"), include_inactive=include_inactive)
+        _append_opencode_message(
+            message, out, index, sess["info"].get("id"),
+            include_inactive=include_inactive, locations=locations,
+        )
     stamp_turn_indices(out)
     return out
 
@@ -332,7 +356,7 @@ def build_subagent_tool_trace_opencode(transcript_path: Path) -> list[ToolCallRe
 
 
 def _append_opencode_message(
-    m: dict, out: list[dict], index: int, session_id: str | None, *, include_inactive: bool
+    m: dict, out: list[dict], index: int, session_id: str | None, *, include_inactive: bool, locations: bool
 ) -> None:
     info = m.get("info") or {}
     source = {
@@ -354,13 +378,20 @@ def _append_opencode_message(
         state = part["state"] if isinstance(part.get("state"), dict) else {}
         inp = state.get("input")
         name = _norm_tool((part.get("tool") or "").lower())
+        if name == "Skill" and isinstance(inp, str):
+            try:
+                inp = json.loads(inp)
+            except ValueError:
+                inp = {}
         mapped = _map_opencode_input(name, inp if isinstance(inp, dict) else {})
         block = {"type": "tool_use", "id": tid, "name": name, "input": mapped}
+        if locations:
+            block["_sift_part_index"] = pos
         status = state.get("status")
         if name == "Skill":
-            skill = mapped.get("name") or mapped.get("skill")
-            if status == "completed" and isinstance(skill, str) and skill.strip():
-                mapped["skill"] = skill.strip()
+            skill = skill_input_name(mapped)
+            if status == "completed" and skill:
+                mapped["skill"] = skill
             else:
                 # Keep both halves for slice diagnostics, omit both from audit evidence.
                 if not include_inactive:
@@ -377,6 +408,9 @@ def _append_opencode_message(
         if status == "error":
             result["is_error"] = True
         results.append(result)
-    out.append({**source, "message": {"role": info.get("role") or "assistant", "content": blocks}})
+    message = {"role": info.get("role") or "assistant", "content": blocks}
+    if locations:
+        message["id"] = info.get("id")
+    out.append({**source, "message": message})
     if results:
         out.append({**source, "message": {"role": "user", "content": results}})

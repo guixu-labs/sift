@@ -361,7 +361,7 @@ def _records_from_dsh(path: Path) -> list[dict]:
     return records
 
 
-def _records_from_cc(transcript_path: Path) -> list[dict]:
+def _records_from_cc(transcript_path: Path, *, strict: bool = False) -> list[dict]:
     """读 Claude Code session JSONL → record 列表（跳过空行 / 坏 JSON 行）。
 
     canonical 记录 = cc 记录形（``{message, parent_tool_use_id?}``）。抽出来供
@@ -377,6 +377,8 @@ def _records_from_cc(transcript_path: Path) -> list[dict]:
             try:
                 records.append(json.loads(line))
             except json.JSONDecodeError:
+                if strict:
+                    raise
                 logging.getLogger(__name__).debug("Optional operation failed; continuing with fallback", exc_info=True)
                 continue
     stamp_turn_indices(records)
