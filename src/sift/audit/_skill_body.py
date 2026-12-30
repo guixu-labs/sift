@@ -22,17 +22,22 @@ _TRUNCATED = re.compile(
 
 def text_of(value) -> str:
     """Lake also serializes arrays of text blocks inside a string."""
-    if isinstance(value, str):
-        if not value.lstrip().startswith("["):
-            return value
+    original = value if isinstance(value, str) else None
+    if original is not None:
+        if not original.lstrip().startswith("["):
+            return original
         try:
-            value = json.loads(value)
+            value = json.loads(original)
         except (ValueError, RecursionError):
-            return value
-    if isinstance(value, list):
-        return "\n".join(b["text"] for b in value if isinstance(b, dict)
-                         and b.get("type") == "text" and isinstance(b.get("text"), str))
-    return ""
+            return original
+    if not isinstance(value, list):
+        return original or ""
+    texts = [b["text"] for b in value if isinstance(b, dict)
+             and b.get("type") == "text" and isinstance(b.get("text"), str)]
+    # Only a nonempty array of text blocks identifies a serialized Lake envelope.
+    if original is not None and (not texts or len(texts) != len(value)):
+        return original
+    return "\n".join(texts)
 
 
 def _digest(text):

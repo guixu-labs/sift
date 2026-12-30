@@ -389,7 +389,9 @@ def _append_opencode_message(
             block["_sift_part_index"] = pos
         status = state.get("status")
         if locations and name != "Skill":
-            block["_sift_status"] = status or "unknown"
+            # Native results are synthesized even without output. As with Skill,
+            # their presence cannot establish completion when status is absent.
+            block["_sift_status"] = status or "missing_status"
         if name == "Skill":
             skill = skill_input_name(mapped)
             if status == "completed" and skill:

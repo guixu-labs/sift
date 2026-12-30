@@ -209,3 +209,35 @@ def test_shell_banner_followed_by_same_named_frontmatter():
                       "---\nname: docs\nno closing delimiter"):
         e, = analyze(tool("bash", {"command": cmd}, "test.py\n---\n" + ambiguous))
         assert e.body.status == "missing"
+
+
+@pytest.mark.parametrize("value", [
+    '["a","b"]', "[]", '  [1, 2]  ', '[{"type":"text","text":"part"},42]',
+    '[{"type":"text","text":null}]', '[{"other":"value"}]',
+])
+def test_json_array_declaration_is_not_a_lake_envelope(value):
+    read_event, shell_event = analyze(tool("read", {"path": PATH}, value),
+                                      tool("bash", {"command": "cat " + PATH}, value))
+    for event in (read_event, shell_event):
+        assert event.body.text == value.strip()
+
+
+def test_text_blocks_decode_without_changing_plain_json():
+    from sift.audit._skill_body import text_of
+
+    blocks = [{"type": "text", "text": "first"}, {"type": "text", "text": "second"}]
+    assert text_of(json.dumps(blocks)) == text_of(blocks) == "first\nsecond"
+    assert text_of(blocks + [{"type": "image"}]) == "first\nsecond"
+    assert text_of('  ["a","b"]  ') == '  ["a","b"]  '
+
+
+@pytest.mark.parametrize("output", ["", "body"])
+def test_native_missing_status_is_unknown_even_with_synthetic_result(output):
+    parts = [tool("skill", {"name": "docs"}, output), tool("read", {"path": PATH}, output),
+             tool("bash", {"command": "cat " + PATH}, output)]
+    for part in parts:
+        del part["state"]["status"]
+    events = analyze(*parts)
+    assert [e.form for e in events] == ["a", "b-read", "b-shell"]
+    assert all(e.load_status == e.reason == "unknown" and e.output == output for e in events)
+    assert all(e.body.body_hash is None for e in events)
