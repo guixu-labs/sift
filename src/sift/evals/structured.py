@@ -84,15 +84,15 @@ def _rec(base: dict, agent) -> dict:
     return base
 
 
-def load_structured_records(path: Path) -> list[dict]:
+def load_structured_records(path: Path, *, preserve_calls: bool = False) -> list[dict]:
     """结构化 JSON → canonical cc records，按协议版本分派 loader。"""
     data = json.loads(path.read_text(encoding="utf-8"))
     version = data.get("version", 1)
     if version is None or version == "1":
-        return _load_v1_records(data)
+        return _load_v1_records(data, preserve_calls=preserve_calls)
     if type(version) is int:
         if version == 1:
-            return _load_v1_records(data)
+            return _load_v1_records(data, preserve_calls=preserve_calls)
         if version == 2:
             return _load_v2_records(data, path)
     raise InputError(f"{path}: 不支持 sift-records version {version}")
@@ -227,7 +227,7 @@ def _normalize_tool_input(name: str, value: object) -> tuple[str, dict]:
     return normalized_name, inp
 
 
-def _load_v1_records(data: dict) -> list[dict]:
+def _load_v1_records(data: dict, *, preserve_calls: bool = False) -> list[dict]:
     """每个 friendly record 展开为:一条主消息(text + tool_use 块);若有 result,
     再跟一条 user 消息装 tool_result(按 tool_use_id 回流,cc digest pass1 只从 user 收)。
     skill 调用归一:``name="skill"`` → ``"Skill"``、``input.name`` → ``input.skill``。
@@ -235,7 +235,7 @@ def _load_v1_records(data: dict) -> list[dict]:
     out: list[dict] = []
     counter = 0
     for rec in data.get("records") or []:
-        counter = _append_v1_record(rec, out, counter)
+        counter = _append_v1_record(rec, out, counter, preserve_calls=preserve_calls)
     stamp_turn_indices(out)
     return out
 
@@ -362,7 +362,7 @@ def _load_v2_records(data: dict, path: Path) -> list[dict]:
     return out
 
 
-def _append_v1_record(rec, out, counter):
+def _append_v1_record(rec, out, counter, *, preserve_calls=False):
     role = rec.get("role") or "assistant"
     ptid = rec.get("parent_tool_use_id")
     agent = rec.get("agent")
@@ -373,14 +373,17 @@ def _append_v1_record(rec, out, counter):
         blocks.append({"type": "text", "text": text})
     for tc in rec.get("tool_calls") or []:
         counter += 1
-        tid = f"tu_{counter}"
+        tid = (tc.get("id") if preserve_calls else None) or f"tu_{counter}"
         name = _norm_tool(tc.get("name") or "")
         inp = dict(tc.get("input") or {})
         if name == "Skill" and "skill" not in inp:
             # producer 用 input.name(insight 形)→ 归一到 input.skill(cc slicer 认)
             if inp.get("name"):
                 inp["skill"] = inp["name"]
-        blocks.append({"type": "tool_use", "id": tid, "name": name, "input": inp})
+        block = {"type": "tool_use", "id": tid, "name": name, "input": inp}
+        if preserve_calls:
+            block["_sift_is_error"] = bool(tc.get("is_error"))
+        blocks.append(block)
         if not (tc.get("result") is not None):
             continue
         results.append((tid, tc.get("result")))
