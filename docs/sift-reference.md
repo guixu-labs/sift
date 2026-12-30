@@ -360,6 +360,15 @@ sift audit path/to/skill/ --transcript opencode-session.json
 sift audit path/to/skill/ --db opencode.db
 ```
 
+**OpenCode 原生目录**可以只提供根目录。自动模式按会话、成功的显式 Skill 调用和历史正文版本切片，可能发起多次模型请求。指定声明时只审计命中该 Skill 的会话，默认审整条会话，传 `--kind skill` 可收窄到调用段。
+
+```bash
+sift audit --run ./sessions -o ./reports
+sift audit ./skills/docs --run ./sessions --kind skill -o ./docs-reports
+```
+
+目录模式在输出目录写入 `run-summary.json`、`results.jsonl` 和每个成功作业的独立报告。原有 workflow bundle 仍需声明，继续在输出根目录生成 `audit-report.json`。
+
 > **`--transcript` 吃两种格式(按后缀自动分派)**：cc 会话 `.jsonl`(逐行 JSON 记录,含 `Skill`/`Read`/`Write`/`Bash` tool_use);opencode session `.json`(`opencode session export <sessionID>` 的产出,顶层 `info`/`messages`;**1.x/2.x 两种导出格式都认**——2.x 消息改用顶层 `type`/`text`/`content`、无 session 级 agent,sift 加载时单点归一,对账语义不变)。两者重建成同一 `SessionDigest` 再对账(经同一条 canonical 重建路径:归一到 cc-record 形 → 共享 `_digest_from_records`,三源重建逻辑单处定义);`--kind` 选锚点(`skill` 按 `Skill` tool_use、`agent` 按 `agent` 归属);OpenCode 的 skill 切片以单个 session 为作用域。`run --task` 两种执行器都支持(默认 `cc` 产 `.jsonl`,`--executor opencode` 产 `.json`),run 产的 transcript 直接喂 audit 即可。生产导出 opencode 会话喂 audit(opencode 2.x):`opencode session list` 找 id → `opencode session export <id> > session.json`(**导原文**,audit 靠 part.text 判遵循性;`--sanitize` 仅用于对外分享脱敏版,脱敏后别喂 audit)→ `sift audit --transcript session.json`。
 
 > **拿到一个 opencode `.db` 文件,一行进 audit**(别人/别处拷来的库,不是你本机默认库):直接用 `--db`,sift 内部把 list/export/audit 全包了(隔离 `XDG_DATA_HOME` 指向那个 .db、**不碰本机真库**;需 opencode CLI 在 PATH):
@@ -384,7 +393,8 @@ sift audit path/to/skill/ --db opencode.db
 
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
-| `--transcript` | — | 真实会话 transcript（cc `.jsonl` 或 opencode session `.json`，按格式自动分派；**可重复**，多 transcript 聚合)。与 `--db` 二选一,都不给 → exit 2 |
+| `--run` | — | workflow bundle 或已展开的原生会话目录。原生目录仅支持 Skill 审计，自动模式默认按调用切片，不支持 `--open`。 |
+| `--transcript` | — | 真实会话 transcript（cc `.jsonl` 或 opencode session `.json`，按格式自动分派；**可重复**，多 transcript 聚合)。与 `--db`、`--run` 三选一 |
 | `--db` | — | opencode `.db` 文件:内部自动 list/export/audit(隔离 `XDG_DATA_HOME`、不碰本机真库;需 opencode CLI)。与 `--transcript` 互斥 |
 | `--session` | — | `--db` 下指定 session id;不给则单 session 自动选、多个列出让你挑了重跑(仅搭 `--db`) |
 | `--kind` | (无) | 不传=**宽松全 session 模式**(整条 transcript 对 body 对账、不切分,**skill/agent/root 三者共同默认**);传 `skill`\|`agent`\|`root`=精确收窄到对应执行段(`skill` 按 `Skill` 调用切;`agent` 按 `agent` 归属切;`root` 切顶层主 agent 作用域——cc `parent_tool_use_id` 为空 / opencode `session.info.agent`,target 名忽略)。**不传但 transcript 含可收窄锚点 → 黄字对称提示可加 `--kind`**(skill/agent/root 一视同仁、非阻断、宽松照跑)。 |

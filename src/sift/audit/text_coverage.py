@@ -306,13 +306,20 @@ def build_text_coverage(skill_body: str, findings: list[AuditFinding]) -> TextCo
     models: list[TextCoverageUnit] = []
     counters = {"covered": 0, "uncovered": 0, "unmodeled": 0}
     for i, u in enumerate(units):
-        state = _unit_state(u.kind, unit_instructions.get(i, []))
+        entries = unit_instructions.get(i, [])
+        state = _unit_state(u.kind, entries)
+        if not entries or u.kind == "heading":
+            evidence = "not_applicable"
+        elif all(entry.status in {"covered", "uncovered"} for entry in entries):
+            evidence = "confirmed"
+        else:
+            evidence = "conservative"
         if state:
             counters[state] += 1
         models.append(
             TextCoverageUnit(
                 kind=u.kind, start=u.start, end=u.end, text=u.text, state=state, heading=u.heading,
-                instructions=unit_instructions.get(i, []),
+                instructions=entries, evidence_status=evidence,
             )
         )
     total = sum(counters.values())

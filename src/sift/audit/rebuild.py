@@ -13,13 +13,13 @@ from __future__ import annotations
 from pathlib import Path
 
 from sift.errors import SiftError
-from sift.evals.opencode import build_digest_from_opencode, is_opencode_session
-from sift.evals.transcript import SessionDigest, build_digest, build_digest_from_dsh, is_dsh_session
+from sift.evals.opencode import RecordTranscript, build_digest_from_opencode, is_opencode_session
+from sift.evals.transcript import SessionDigest, _digest_from_records, build_digest, build_digest_from_dsh, is_dsh_session
 from sift.models import ToolCallRecord
 
 
 def rebuild(
-    transcript_path: Path,
+    transcript_path: Path | RecordTranscript,
     *,
     locate_turns: bool = False,
 ) -> tuple[list[ToolCallRecord], str, SessionDigest]:
@@ -44,15 +44,18 @@ def rebuild(
         SiftError: 文件不存在;或文件存在但 digest 全空
             (无 user_turn 且 manifest 空且 tool_trace 空 —— 即未产出可用内容)。
     """
-    if not transcript_path.exists():
+    in_memory = isinstance(transcript_path, RecordTranscript)
+    if not in_memory and not transcript_path.exists():
         raise SiftError(f"transcript 文件不存在: {transcript_path}")
 
-    if is_dsh_session(transcript_path):
+    if not in_memory and is_dsh_session(transcript_path):
         digest = build_digest_from_dsh(transcript_path, locate_turns=locate_turns)
     elif is_opencode_session(transcript_path):
         digest = build_digest_from_opencode(transcript_path, locate_turns=locate_turns)
         if digest.evidence_metadata.get("opencode_skill_slice", {}).get("has_execution") is False:
             raise SiftError("只观察到 skill 加载，缺少后续执行证据，跳过此段判定")
+    elif isinstance(transcript_path, RecordTranscript):
+        digest = _digest_from_records(transcript_path.records, locate_turns=locate_turns)
     else:
         digest = build_digest(transcript_path, locate_turns=locate_turns)
 

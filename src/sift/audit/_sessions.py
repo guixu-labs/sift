@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter, defaultdict
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from hashlib import sha256
@@ -31,6 +31,7 @@ class Session:
     error: str = ""
     lineage_error: str = ""
     created: int | None = None
+    opencode_info: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -231,7 +232,8 @@ def _native(
     session = normalize_opencode_session(data, ordered=ordered, keep_context=True)
     sid, parent = _identity(data)
     created = (data["info"].get("time") or {}).get("created")
-    return Session(sid, sources, opencode_records(session, locations=True), parent, created=created)
+    return Session(sid, sources, opencode_records(session, locations=True), parent, created=created,
+                   opencode_info={"agent": session["info"].get("agent")})
 
 
 def _file_ref(path: Path) -> SessionRef:
@@ -365,12 +367,12 @@ def _read_group(sid, entries, databases, groups):
     return replace(first, sources=tuple(entries), parent_id=next(iter(parents), None), root_id=root, lineage_error=issue)
 
 
-def _iter_sessions(source: Path) -> Iterator[Session]:
+def _iter_sessions(source: Path, *, paths: Iterable[Path] | None = None) -> Iterator[Session]:
     """Resolve identities first, then normalize each session copy once."""
     groups = defaultdict(list)
     databases = {}
     with ExitStack() as stack:
-        for path in _discover(source):
+        for path in (_discover(source) if paths is None else paths):
             try:
                 if path.suffix in _DB:
                     db = Database(path, stack)

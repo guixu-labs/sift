@@ -55,7 +55,11 @@ def parse_skill_md(
                 )
         raise SkillParseError(f"SKILL.md not found in {skill_path}")
 
-    content = skill_file.read_text(encoding="utf-8")
+    return parse_skill_content(skill_file.read_text(encoding="utf-8"))
+
+
+def parse_skill_content(content: str) -> tuple[str, str, str, dict, str]:
+    """Parse a declaration from disk or a historical Skill response."""
     lines = content.split("\n")
 
     if not lines or lines[0].strip() != "---":

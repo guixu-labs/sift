@@ -129,7 +129,7 @@ from sift.concurrency import (
     RATE_LIMIT_BACKOFF,
 )
 from sift.errors import SiftError
-from sift.evals.opencode import transcript_source
+from sift.evals.opencode import RecordTranscript, transcript_source
 from sift.execution.error_triage import classify_error
 from sift.llm_transport import HttpRateLimited, LLMCallConfig, TransportUnavailable, resolve_llm_transport
 from sift.models import (
@@ -1633,7 +1633,8 @@ class TranscriptAuditor:
         return findings
 
     def audit(
-        self, skill_name: str, skill_body: str, transcripts: list[Path], options: AuditOptions = AuditOptions()
+        self, skill_name: str, skill_body: str, transcripts: list[Path | RecordTranscript],
+        options: AuditOptions = AuditOptions()
     ) -> AuditReport:
         """聚合主入口:把 skill 声明的指令 + transcript 反推声明逐条对账若干 transcript。
 
@@ -1655,7 +1656,7 @@ class TranscriptAuditor:
         Args:
             skill_name: skill 名(填进 report.skill_name)。
             skill_body: SKILL.md 正文(``InstructionExtractor.extract`` 的输入)。
-            transcripts: Claude Code session JSONL 路径列表(逐个 rebuild)。
+            transcripts: 会话文件或已归一化的目录会话切片(逐个 rebuild)。
             model: LLM 模型名(None 走 call_claude 默认)。
             timeout: LLM 调用超时秒数。
             locate_turns: turn 定位开关(默认 False=关)。True 时 rebuild 给 digest 加
@@ -1776,7 +1777,9 @@ class TranscriptAuditor:
         stage_seconds["headline"] = time.perf_counter() - _t
         return instructions, refine_dropped_count
 
-    def _audit_transcript(self, tp: Path, display: str, aux_for_tp: list | None, context: AuditContext) -> None:
+    def _audit_transcript(
+        self, tp: Path | RecordTranscript, display: str, aux_for_tp: list | None, context: AuditContext
+    ) -> None:
         """重建并判定一份 transcript；无效输入只记警告，不影响其余输入。"""
         state = context.collected
         try:

@@ -166,7 +166,7 @@ def scope_signals(transcript_paths: list[Path], name: str) -> set[str]:
     return signals
 
 
-def _slice_skill_invoke(records: list[dict], target: str) -> list[list[dict]]:
+def _slice_skill_invoke(records: list[dict], target: str | None) -> list[list[dict]]:
     """Slice each invocation, sharing context for calls in the same message.
 
     A later Skill-bearing *message* closes the prior group. Two calls in one
@@ -176,15 +176,16 @@ def _slice_skill_invoke(records: list[dict], target: str) -> list[list[dict]]:
     """
     agent_ids = _find_agent_ids(records)
     scope_state: dict[str | None, dict] = {}
-    skill_spans: list[tuple[list[int], str]] = []
+    segments: list[list[dict]] = []
 
     def _flush(state: dict) -> None:
-        if state.get("cur"):
-            for skill, tool_id in state.get("active", []):
-                if skill == target:
-                    skill_spans.append((list(state["cur"]), tool_id))
+        for anchor_id in state["active"]:
+            segment = state["cur"].copy()
+            if anchor_id:
+                segment[0] = {**segment[0], "_sift_slice_anchor_id": anchor_id}
+            segments.append(segment)
 
-    for i, rec in enumerate(records):
+    for rec in records:
         # Unmatched capture has no reliable Skill invocation association.  Keep
         # it for loose/root/agent audit, but do not silently assign it to the
         # last active skill merely because it was serialized nearby.
@@ -196,12 +197,13 @@ def _slice_skill_invoke(records: list[dict], target: str) -> list[list[dict]]:
         calls = _skill_calls_of(rec)
         if calls:
             _flush(state)
-            state["active"] = calls
-            state["cur"] = [i] if any(skill == target for skill, _ in calls) else []
+            # A missing target selects every Skill in a directory audit.
+            state["active"] = [tid for skill, tid in calls if target is None or skill == target]
+            state["cur"] = [rec]
             continue
 
-        if any(skill == target for skill, _ in state["active"]):
-            state["cur"].append(i)
+        if state["active"]:
+            state["cur"].append(rec)
 
         # depth-1 closure only:主作用域里的 Agent tool_result 结束对应子 agent 作用域。
         # 嵌套子 agent(深度≥2)的 Agent tool_result 出现在父作用域(scope≠None),不在此
@@ -218,16 +220,8 @@ def _slice_skill_invoke(records: list[dict], target: str) -> list[list[dict]]:
                 sub["active"] = []
                 sub["cur"] = []
 
-    # transcript 末:刷掉所有仍活跃的 skill 段
     for state in scope_state.values():
         _flush(state)
-
-    segments: list[list[dict]] = []
-    for span, anchor_id in skill_spans:
-        segment = [records[k] for k in span]
-        if anchor_id:
-            segment[0] = {**segment[0], "_sift_slice_anchor_id": anchor_id}
-        segments.append(segment)
     return segments
 
 
@@ -367,6 +361,15 @@ def slice_transcript(transcript_path: Path, target: str, kind: str) -> list[list
     return slice_records(_records(transcript_path), target, kind)
 
 
+def opencode_skill_anchor(span: list[dict], target: str) -> dict:
+    return {
+        "name": target,
+        "call_id": span[0].get("_sift_slice_anchor_id", ""),
+        "message_indices": list(dict.fromkeys(record["_sift_message_index"] for record in span)),
+        "has_execution": skill_span_has_execution(span),
+    }
+
+
 def slice_opencode_by_skill(path: Path, target: str) -> list[dict]:
     """Project shared skill spans back to native messages, once per call."""
     session = load_opencode_session(path)
@@ -381,21 +384,15 @@ def slice_opencode_by_skill(path: Path, target: str) -> list[dict]:
         logging.getLogger(__name__).warning("OpenCode 未激活的 skill 调用 %s: %s", path.name, dict(skipped))
     slices = []
     for span in slice_records(records, target, "skill"):
-        indices = list(dict.fromkeys(record["_sift_message_index"] for record in span))
-        anchor = {
-            "name": target,
-            "call_id": span[0].get("_sift_slice_anchor_id", ""),
-            "message_indices": indices,
-            "has_execution": skill_span_has_execution(span),
-        }
+        anchor = opencode_skill_anchor(span, target)
         slices.append({
             "info": {**session["info"], "_sift_skill_slice": anchor},
-            "messages": [session["messages"][i] for i in indices],
+            "messages": [session["messages"][i] for i in anchor["message_indices"]],
         })
     return slices
 
 
-def slice_records(records: list[dict], target: str, kind: str) -> list[list[dict]]:
+def slice_records(records: list[dict], target: str | None, kind: str) -> list[list[dict]]:
     """Slice canonical records without a file-format round trip."""
     if not records:
         return []
@@ -403,7 +400,7 @@ def slice_records(records: list[dict], target: str, kind: str) -> list[list[dict
         segments = _slice_root(records)
     elif kind == "skill":
         segments = _slice_skill_invoke(records, target)
-    elif kind == "agent":
+    elif kind == "agent" and target is not None:
         segments = _slice_agent(records, target)
     else:
         raise ValueError(f"kind 必须是 'root' / 'skill' / 'agent',收到 {kind!r}")

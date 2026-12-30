@@ -61,7 +61,7 @@ python3 --version || python --version  # 必须：>= 3.10
 | 做门禁判决但没有 benchmark.json | "`gate` 需要先跑过 `eval` 产出 benchmark.json" |
 | 做遵循性对账但没有 transcript | "`audit` 需要真实会话 transcript（cc `.jsonl` 或 opencode session `.json`），请提供" |
 
-> 注意位置参数差异：`inspect` / `freeze` 吃 **evals.json 路径**，`audit` 吃 **skill 目录 + `--transcript`**，其余多数吃 **skill 目录**。给错会被拒。
+> 注意位置参数差异：`inspect` / `freeze` 吃 **evals.json 路径**，`audit` 通过 `--transcript`、`--db` 或 `--run` 选择证据，仅原生目录可以省略声明，其余多数吃 **skill 目录**。给错会被拒。
 
 ---
 
@@ -291,11 +291,21 @@ sift audit /path/to/skill/ --transcript big-multi-skill.jsonl --kind skill
 sift audit /path/to/skill/ --transcript opencode-session.json
 ```
 
+**OpenCode 原生目录**可以只提供根目录。自动模式按会话、成功的显式 Skill 调用和历史正文版本切片，可能发起多次模型请求。指定声明时只审计命中该 Skill 的会话，默认审整条会话，传 `--kind skill` 可收窄到调用段。
+
+```bash
+sift audit --run ./sessions -o ./reports
+sift audit ./skills/docs --run ./sessions --kind skill -o ./docs-reports
+```
+
+目录模式在输出目录写入 `run-summary.json`、`results.jsonl` 和每个成功作业的独立报告。原有 workflow bundle 仍需声明，继续在输出根目录生成 `audit-report.json`。
+
 > **`--transcript` 吃两种格式(按后缀自动分派)**：cc 会话 `.jsonl`（逐行 JSON 记录，含 `Skill`/`Read`/`Write`/`Bash` tool_use）；opencode session `.json`（`opencode export <sessionID>` 的产出，顶层 `info`/`messages`，parts 嵌在 message 里、role/agent 在 `message.info`）。两者重建成同一 `SessionDigest` 再对账(经同一条 canonical 重建路径:归一到 cc-record 形 → 共享重建器,三源一致)。生产导出：`opencode session list` 找 id → `opencode export <id> > session.json`（`--sanitize` 可脱敏分享）。**拿到一个 opencode `.db` 文件**(别处拷来的库):直接 `audit --db handed.db` —— 内部自动 list/export/audit(单 session 自动选,多个列出让你挑;底层 = XDG 隔离 + `opencode export`,完整见 reference audit 段)。`run` 命令产的 transcript 默认 cc 格式（`.jsonl`）；给 `--executor opencode` 时产 opencode 格式（`.json`）。
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `--transcript` | **必填** | 真实会话 transcript（cc `.jsonl` 或 opencode session `.json`，按格式自动分派；**可重复**，多 transcript 聚合） |
+| `--run` | — | workflow bundle 或已展开的原生会话目录。原生目录仅支持 Skill 审计，自动模式默认按调用切片，不支持 `--open`。 |
+| `--transcript` | — | 真实会话 transcript（cc `.jsonl` 或 opencode session `.json`，按格式自动分派；**可重复**，多 transcript 聚合） |
 | `--kind` | (无) | `skill`|`agent`|`root`：切本 skill/agent 被调用/被 dispatch / 主 agent 作用域段（`skill` 按 `Skill` 调用切；`agent` 按 `agent` 归属切；`root` 切顶层主 agent 作用域——cc `parent_tool_use_id` 为空 / opencode `session.info.agent`，target 名忽略） |
 | `--output` / `-o` | ./output | 输出目录 |
 | `--model` | 默认 | 语义判定 LLM |
