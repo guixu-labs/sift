@@ -383,6 +383,8 @@ def _append_v1_record(rec, out, counter, *, preserve_calls=False):
         block = {"type": "tool_use", "id": tid, "name": name, "input": inp}
         if preserve_calls:
             block["_sift_is_error"] = bool(tc.get("is_error"))
+            if name == "Skill" and not tc.get("id") and tc.get("result") is None:
+                block["_sift_legacy_anchor"] = True
         blocks.append(block)
         if not (tc.get("result") is not None):
             continue

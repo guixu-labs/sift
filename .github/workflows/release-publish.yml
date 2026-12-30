@@ -106,7 +106,10 @@ jobs:
 
   pack:
     needs: preflight
-    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - name: Checkout source
@@ -142,10 +145,13 @@ jobs:
       - name: Smoke install
         run: node scripts/release/smoke-install.mjs
 
+      # 两个平台都要通过冒烟，发布候选包只从 Linux 上传一次。
       - name: Generate checksums
+        if: runner.os == 'Linux'
         run: sha256sum release-artifacts/*.tgz > release-artifacts/SHA256SUMS
 
       - name: Upload release candidates
+        if: runner.os == 'Linux'
         uses: actions/upload-artifact@v4
         with:
           name: release-candidates
