@@ -304,7 +304,7 @@ sift audit /path/to/skill/ --transcript opencode-session.json
 
 > **`--kind skill` 归段 scope-aware（cc）**：每个 `Skill` 调用起一段、归该 skill 到下一次调用；子 agent（Agent 工具）是独立作用域（记录带 `parent_tool_use_id`），子 agent 里用的 skill 切到 Agent 返回、不污染主 agent。target 调多次 → 多段 → 多 transcript 聚合。**两限制**：① skill 无"返回"信号，"调 A→B→不重调 A 接着干 A"那段归 B（不可测）；② 委派子 skill 折进主 skill（inclusive）需声明、暂不支持。该 skill 没在 transcript 里被调过 → exit 2。
 >
-> OpenCode 的 `--kind skill` 按成功加载的 `skill` 工具调用切片（`state.status=completed`，名称取 `input.name` 或 `input.skill`）。每段从加载消息开始，到下一条成功加载任意 skill 的消息之前或会话结束。同一消息并列加载的 skill 共享后续证据，分别保留调用 ID。失败、未完成或缺少状态的调用不会起段。仅有加载、缺少执行证据时跳过判定并提示。仅有同名角色的历史会话请用 `--kind agent`，按连续同 agent 的消息切片。
+> OpenCode 的 `--kind skill` 按成功加载的 `skill` 工具调用切片（`state.status=completed`）。Sift 从 `state.input` 中依次查找 `skill`、`skill_name`、`name`、`id`，取第一个非空字符串作为 Skill 名称。工具调用自身的 `id` 或 `callID` 用于关联调用结果。每段从加载消息开始，到下一条成功加载任意 skill 的消息之前或会话结束。同一消息并列加载的 skill 共享后续证据，分别保留调用 ID。失败、未完成或缺少状态的调用不会起段。仅有加载、缺少执行证据时跳过判定并提示。仅有同名角色的历史会话请用 `--kind agent`，按连续同 agent 的消息切片。
 >
 > **`--kind root`：审顶层主 agent / 编排者**。切主 agent 作用域对账（其声明常是 workflow 级 SKILL.md，整 session 审计的地基）。**cc** = `parent_tool_use_id` 为空的全部 record（**单 span**：主 agent 自己的 turn + 它发起的 Agent dispatch tool_use/tool_result；子 agent 内部 record 的 `parent_tool_use_id` 指向某 Agent 调用，**排除**、归各自 `kind="agent"` 单元审）；**opencode** = `session.info.agent`（declared 主 agent；主 agent message 被子 agent 夹断可能**多 span**，findings pool 聚合、与单 span 等价——root 是 opencode 上 `--kind` 唯一改变 target 的取值：skill/agent 按声明名、root 取 `session.info.agent`）。**target 名对 root 无意义**（只认作用域、不按名切）。审的是主 agent 的**编排**（dispatch 谁 / 何时 / 怎么接返回），不是子 agent 内部。exit code 不变（无 gate）：cc 主作用域恒非空（never-invoked 不触发 exit 2）；opencode 缺 `session.info.agent` → exit 2。
 

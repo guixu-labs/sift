@@ -321,3 +321,56 @@ def test_native_exports_normalize_once_and_keep_text_only_sessions(tmp_path, mon
     assert seen == ["ses_a", "ses_b"]
     assert _analyze_session(first)[0].skill == "docs"
     assert second.records and not _analyze_session(second)
+
+
+def test_v2_export_copy_uses_database_sequence_before_normalization(tmp_path):
+    db_path = tmp_path / "z.db"  # export is discovered before the database
+    add_v2(db_path, ("ses_pair", None, 10))
+    with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute("INSERT INTO session_message VALUES('u','ses_pair','user',1,20,?)", ('{"text":"run"}',))
+        payload = json.loads(db.execute("SELECT data FROM session_message WHERE id='m'").fetchone()[0])
+        payload["agent"] = "build"
+        del payload["content"][0]["id"]  # fallback call ID depends on the message index
+        db.execute("UPDATE session_message SET data=? WHERE id='m'", (json.dumps(payload),))
+    original, = _iter_sessions(db_path)
+    raw = {"info": {"id": "ses_pair"}, "messages": [
+        {**payload, "id": "m", "type": "assistant", "time": {"created": 10}},
+        {"id": "u", "type": "user", "text": "run", "time": {"created": 20}},
+    ]}
+    path = write(tmp_path / "ses_pair.json", raw)
+    merged, = _iter_sessions(tmp_path)
+    assert not merged.error and set(merged.sources) == {path, db_path}
+    assert merged.records == original.records
+    assert _analyze_session(merged)[0].message_index == 1
+    raw["messages"][1]["text"] = "different"
+    write(path, raw)
+    conflict, = _iter_sessions(tmp_path)
+    assert conflict.error == "conflicting copies"
+
+
+def test_v2_budget_counts_evidence_not_diff_metadata(tmp_path, monkeypatch):
+    from sift.audit import _session_db
+
+    path = tmp_path / "large.db"
+    add_v2(path, ("s", None, 1))
+    with closing(sqlite3.connect(path)) as db, db:
+        try:
+            db.execute("SELECT json_valid('{}')")
+        except sqlite3.OperationalError:
+            pytest.skip("SQLite JSON functions unavailable")
+        payload = json.loads(db.execute("SELECT data FROM session_message").fetchone()[0])
+        state = payload["content"][0]["state"]
+        state["metadata"] = {"diff": "x" * 2048}
+        payload["content"].insert(0, {"type": "diff", "diff": "y" * 2048})
+        payload["content"].append({"type": "text", "text": "done"})
+        db.execute("UPDATE session_message SET data=?", (json.dumps(payload),))
+    monkeypatch.setattr(_session_db, "_SESSION_BYTES", 1024)
+    session, = _iter_sessions(path)
+    event, = _analyze_session(session)
+    assert (event.skill, event.output, event.call_id) == ("new", "body", "v2")
+    assert session.records[0]["message"]["content"][-1]["text"] == "done"
+    state["content"][0]["text"] = "x" * 2048
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("UPDATE session_message SET data=?", (json.dumps(payload),))
+    too_large, = _iter_sessions(path)
+    assert too_large.error == "session too large"

@@ -1691,7 +1691,7 @@ sift audit path/to/test-runner/ --transcript session.json --kind agent   # 审�
 
 现成示例：`fixtures/example-agents/`（test-runner / lint-reviewer，合成违规 transcript + 期望该抓的违规逐条列明），见 [example-agents/README.md](../fixtures/example-agents/README.md)。
 
-> OpenCode 的 `--kind skill` 按成功加载的 `skill` 工具调用切片（`state.status=completed`，名称取 `input.name` 或 `input.skill`）。每段从加载消息开始，到下一条成功加载任意 skill 的消息之前或会话结束。同一消息并列加载的 skill 共享后续证据，分别保留调用 ID。失败、未完成或缺少状态的调用不会起段。仅有加载、缺少执行证据时跳过判定并提示。仅有同名角色的历史会话请用 `--kind agent`，按连续同 agent 的消息切片。
+> OpenCode 的 `--kind skill` 按成功加载的 `skill` 工具调用切片（`state.status=completed`）。Sift 从 `state.input` 中依次查找 `skill`、`skill_name`、`name`、`id`，取第一个非空字符串作为 Skill 名称。工具调用自身的 `id` 或 `callID` 用于关联调用结果。每段从加载消息开始，到下一条成功加载任意 skill 的消息之前或会话结束。同一消息并列加载的 skill 共享后续证据，分别保留调用 ID。失败、未完成或缺少状态的调用不会起段。仅有加载、缺少执行证据时跳过判定并提示。仅有同名角色的历史会话请用 `--kind agent`，按连续同 agent 的消息切片。
 
 ### 13.4 审 root（`--kind root`）：对账顶层主 agent / 编排者
 
@@ -1828,12 +1828,11 @@ tool_use / tool_result         {info, messages, parts}          {role, tool_call
                           SessionDigest
                                  │
                                  ▼   ← OpenCode 切片用目标 skill，其余沿用 info.agent
-                                     （它没 Skill tool_use，重建器抽不到 → opencode 侧补）
                                  │
                                  ▼
                    TranscriptAuditor.audit()（对账）
                    · 多单元会话已按 --kind 先切分 → 每段各自重建、audit 跨段聚合
-                     （cc 按 Skill tool_use / agent 归属 / 主作用域；opencode 按 agent）
+                     （skill 按调用切片，agent 按归属切片，root 取主作用域）
                    · 从声明提指令（6 类 → 4 类，见 §11.2）
                    · 每条指令：命中 tool_trace → PASS（程序，不调 LLM）；
                                 否则 → LLM 语义判（transcript_text）

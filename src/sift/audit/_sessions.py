@@ -42,7 +42,6 @@ class Invocation:
     output: object
     reason: str
     sources: tuple[Path, ...]
-    form: str = "a"
 
     @property
     def invocation_id(self) -> str:
@@ -124,11 +123,21 @@ def _identity(data):
     return sid, info.get("parentID") or info.get("parent_id")
 
 
-def _native(data: dict, sources: tuple[Path, ...], *, ordered: bool = False) -> Session:
+def _native(
+    data: dict, sources: tuple[Path, ...], *, ordered: bool = False, sequence: dict[str, int] | None = None
+) -> Session:
     if not isinstance(data, dict) or not isinstance(data.get("messages"), list) or not isinstance(data.get("info"), dict):
         raise InvalidSource("invalid export")
     if any(not isinstance(m, dict) or ("info" not in m and not m.get("type")) for m in data["messages"]):
         raise InvalidSource("invalid native message")
+    if sequence is not None:
+        # Align before assigning agents, fallback call IDs and message indices.
+        def position(message):
+            mid = (message.get("info") or message).get("id")
+            return sequence.get(mid, len(sequence))
+
+        data = {**data, "messages": sorted(data["messages"], key=position)}
+        ordered = True
     session = normalize_opencode_session(data, ordered=ordered, keep_context=True)
     sid, parent = _identity(data)
     created = (data["info"].get("time") or {}).get("created")
@@ -159,7 +168,7 @@ def _file_ref(path: Path) -> SessionRef:
     return SessionRef(path, *_identity(data))
 
 
-def _file(ref: SessionRef) -> Session:
+def _file(ref: SessionRef, sequence: dict[str, int] | None = None) -> Session:
     path = ref.path
     if ref.structured:
         return Session(ref.sid, (path,), load_structured_records(path, preserve_calls=True))
@@ -171,13 +180,13 @@ def _file(ref: SessionRef) -> Session:
             ids = {r["info"]["sessionID"] for r in rows}
             if len(ids) != 1:
                 raise InvalidSource("mixed sessions")
-            return _native({"info": {"id": ids.pop()}, "messages": rows}, (path,))
+            return _native({"info": {"id": ids.pop()}, "messages": rows}, (path,), sequence=sequence)
         ids = {r.get("sessionId") or r.get("session_id") for r in rows} - {None}
         if len(ids) > 1 or not any(isinstance(r.get("message"), dict) for r in rows):
             raise InvalidSource("invalid jsonl")
         sid = ref.sid if ref.parent else next(iter(ids), path.stem)
         return Session(sid, (path,), rows, ref.parent)
-    return _native(json.loads(path.read_bytes()), (path,))
+    return _native(json.loads(path.read_bytes()), (path,), sequence=sequence)
 
 
 def _is_index(path: Path) -> bool:
@@ -245,12 +254,18 @@ def _read_group(sid, entries, databases, groups):
     if len(parents) > 1:
         raise InvalidSource("conflicting parents")
     first = None
-    for path, entry in entries.items():
+    sequence = None
+    # Prefer the DB sequence over export timestamps regardless of discovery order.
+    # Two databases with different sequences must still conflict.
+    for entry in sorted(entries.values(), key=lambda ref: not ref.v2):
+        path = entry.path
         if path in databases:
             data = databases[path].read(entry)
+            if entry.v2 and len(entries) > 1:
+                sequence = {m["id"]: i for i, m in enumerate(data["messages"])}
             current = _native(data, (path,), ordered=entry.v2)
         else:
-            current = _file(entry)
+            current = _file(entry, sequence)
         if current.session_id != sid or (current.parent_id and current.parent_id not in parents):
             raise InvalidSource("session id mismatch")
         if first is not None and first.records != current.records:

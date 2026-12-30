@@ -17,6 +17,7 @@ class InvalidSource(ValueError):
     """Safe to report without including transcript contents."""
 
 
+_SESSION_BYTES = 128 * 1024**2
 READ_ERRORS = (InputError, OSError, sqlite3.Error, ValueError, TypeError, AttributeError, KeyError, RecursionError)
 _V1 = {
     "session": {"id", "time_created"},
@@ -27,6 +28,40 @@ _V2 = {
     "session_v2": {"id", "time_created"},
     "session_message": {"id", "session_id", "seq", "type", "time_created", "data"},
 }
+
+
+# Project inline 2.x blocks before transferring them to Python. Keep tool
+# inputs, errors and text results intact. Diff metadata and reasoning are
+# unused by the normalizer and must not consume the session evidence budget.
+_V2_EVIDENCE = """
+CASE WHEN json_valid(data) THEN
+  CASE WHEN json_type(data) != 'object' THEN NULL
+  WHEN type != 'assistant' THEN json_object(
+    'text', json_extract(data, '$.text'), 'summary', json_extract(data, '$.summary'))
+  WHEN json_type(data, '$.content') IN ('array', 'null') OR json_type(data, '$.content') IS NULL
+  THEN json_object('agent', json_extract(data, '$.agent'), 'content', (
+    SELECT json_group_array(CASE
+      WHEN block.type != 'object' THEN NULL
+      WHEN json_extract(block.value, '$.type') = 'text' THEN
+        json_object('type', 'text', 'text', json_extract(block.value, '$.text'))
+      ELSE json_object(
+        'type', 'tool', 'name', json_extract(block.value, '$.name'),
+        'id', json_extract(block.value, '$.id'), 'callID', json_extract(block.value, '$.callID'),
+        'state', json_object(
+          'status', json_extract(block.value, '$.state.status'),
+          'input', json_extract(block.value, '$.state.input'),
+          'error', json_extract(block.value, '$.state.error'),
+          'content', (SELECT json_group_array(json_object('type', 'text', 'text', json_extract(r.value, '$.text')))
+                      FROM json_each(block.value, '$.state.content') AS r
+                      WHERE r.type = 'object' AND json_extract(r.value, '$.type') = 'text')
+        ))
+      END)
+    FROM json_each(data, '$.content') AS block
+    WHERE json_type(data, '$.content') = 'array'
+      AND (block.type != 'object' OR json_extract(block.value, '$.type') IN ('tool', 'text'))
+  )) END
+END
+"""
 
 
 @dataclass(frozen=True)
@@ -92,9 +127,10 @@ class Database:
         try:
             self.db.execute("SELECT json_valid('{}')")
         except sqlite3.OperationalError:
-            self.projection = "data"
+            self.v1_projection = self.v2_projection = "data"
         else:
-            self.projection = """CASE WHEN json_valid(data) THEN json_object(
+            self.v2_projection = _V2_EVIDENCE
+            self.v1_projection = """CASE WHEN json_valid(data) THEN json_object(
                 'role', json_extract(data, '$.role'), 'agent', json_extract(data, '$.agent'),
                 'time', json_extract(data, '$.time')) END"""
 
@@ -130,7 +166,7 @@ class Database:
             yield SessionRef(self.path, sid, parent, created, bool(v2))
 
     def read(self, ref: SessionRef) -> dict:
-        remaining = 128 * 1024**2
+        remaining = _SESSION_BYTES
 
         def decode(raw, location):
             nonlocal remaining
@@ -152,7 +188,7 @@ class Database:
         return {"info": info, "messages": reader(ref.sid, decode)}
 
     def _v2_messages(self, sid, decode):
-        sql = """SELECT id, type, time_created, data FROM session_message
+        sql = f"""SELECT id, type, time_created, {self.v2_projection} FROM session_message
                  WHERE session_id=? AND type IN ('user','assistant','system','skill','synthetic','compaction')
                  ORDER BY seq, id"""
         messages = []
@@ -171,7 +207,7 @@ class Database:
 
     def _v1_messages(self, sid, decode):
         messages = {}
-        sql = f"SELECT id, {self.projection} FROM message WHERE session_id=? ORDER BY time_created,id"
+        sql = f"SELECT id, {self.v1_projection} FROM message WHERE session_id=? ORDER BY time_created,id"
         for mid, raw in self.db.execute(sql, (sid,)):
             info = decode(raw, f"invalid message {mid}")
             if mid in messages or not mid or not info.get("role"):
