@@ -75,14 +75,13 @@ jobs:
       - name: Unit tests (launcher, python environment, packaging)
         run: npm test
 
-  # 真实安装冒烟在三种桌面系统各跑一遍:wheel → 2 个 tgz → 结构校验 → 临时 HOME 里 npm i -g,
-  # 首次运行要真的把 Python 环境建起来。找解释器、建环境的路径在 macOS / Windows 上与 Linux 不同
-  # (python vs py -3、bin/ vs Scripts/、sift vs sift.exe),只能靠真跑覆盖。产物与平台无关,不传给别的 job。
+  # Linux 和 Windows 跑真实安装冒烟，覆盖首次运行时的解释器查找和 Python 环境创建。
+  # macOS 冒烟移到手动触发的 release-publish.yml。
   smoke:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest, windows-latest]
+        os: [ubuntu-24.04, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
