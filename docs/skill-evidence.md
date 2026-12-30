@@ -1,7 +1,25 @@
 # Skill 调用证据与正文恢复
 
-本文说明 Sift 内部会话读取器的行为。现有 `sift audit` 的入口和切片规则保持不变。
+本文说明 Sift 会话读取器和原生目录审计。单库、transcript 和 workflow bundle 的原有用法保持兼容。
 解析只读取会话中已经出现的证据，不调用模型、不执行命令，也不去当前工作区查找历史声明。
+
+## 原生目录审计
+
+**OpenCode 原生目录**可以只提供根目录。自动模式按会话、成功的显式 Skill 调用和历史正文版本切片，可能发起多次模型请求。指定声明时只审计命中该 Skill 的会话，默认审整条会话，传 `--kind skill` 可收窄到调用段。
+
+```bash
+sift audit --run ./sessions -o ./reports
+sift audit ./skills/docs --run ./sessions --kind skill -o ./docs-reports
+```
+
+目录模式在输出目录写入 `run-summary.json`、`results.jsonl` 和每个成功作业的独立报告。原有 workflow bundle 仍需声明，继续在输出根目录生成 `audit-report.json`。
+
+- 根目录存在 `workflow.json` 或 `workflow.schema.json` 时优先校验 bundle，校验失败直接报错。原生目录递归读取 OpenCode SQLite 库、`ses_*.json` 和 JSONL。请先解压归档。输入与输出使用不同目录。
+- 自动模式只审计有完整历史正文和执行证据的 A 形调用。同一版本的重复调用分别切片后合并为一个作业。同一消息并列加载的不同 Skill 共享后续执行证据。同一消息中同名声明版本冲突时跳过。B/C 形只记录候选，暂不用于自动切片。旧版结构化 transcript 继续使用已有标记，无需补交工具结果。
+- 指定声明时使用调用方提供的正文。报告分别标记 `supplied` 和 `historical`，避免将当前声明误当成历史版本。作业按序执行，`--max-concurrent` 继续控制判官并发，沿用单项判定超时。每次运行独立计费，重跑不自动复用结果。
+- `results.jsonl` 按项记录来源、父子关系、调用位置、正文哈希、范围、费用和报告校验值。成功报告位于 `<job_id>/audit-report.json`，同目录有 HTML。报告中的 `run.declaration_units` 保存声明原文行号、文本哈希和段落匹配键。按 [JSON Schema](native-run.schema.json) 校验汇总文件、逐条结果和原生作业报告。以本次结果清单为准，不枚举旧作业目录。
+- `run-summary.json` 汇总输入和作业计数，空目录为 `empty`，无合格作业为 `no_candidates`。单条损坏不阻塞后续会话。有失败或待处理项时返回 1，连续三次判官不可用会停止派发并标记后续作业为 `pending`。作业执行中手动中断返回 130。输入参数错误返回 2。
+- 每份新报告的 `text_coverage.units[].evidence_status` 标记证据可靠性。仅 `confirmed` 结合 `state=uncovered` 能确认未覆盖。`conservative` 表示至少一条指令无法判定，`not_applicable` 表示标题或未建模段落。旧报告缺少该字段时不可推断为已确认。覆盖率及展示状态沿用原算法。
 
 ## 一次调用能证明什么
 

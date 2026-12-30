@@ -140,6 +140,8 @@ class TestBuildTextCoverage:
         assert para_repro.state == "covered"
         assert bullet_read.state == "uncovered"  # 全 NA → 指令 uncovered → 单元黄
         assert prose.state == "unmodeled"
+        assert bullet_confirm.evidence_status == bullet_read.evidence_status == "confirmed"
+        assert prose.evidence_status == cov.units[0].evidence_status == "not_applicable"
 
     @staticmethod
     def test_same_unit_mixed_statuses_pull_yellow():
@@ -159,6 +161,7 @@ class TestBuildTextCoverage:
         cov = build_text_coverage(_BODY, findings)
         bullet = next(u for u in cov.units if u.kind == "bullet" and "向用户确认" in u.text)
         assert bullet.state == "uncovered"
+        assert bullet.evidence_status == "conservative"
         assert len(bullet.instructions) == 2
 
     @staticmethod
@@ -317,3 +320,21 @@ class TestBuildTextCoverage:
         assert cov.total_units == 2
         assert cov.coverage_rate == pytest.approx(1.0)  # covered/modeled = 1/1
         assert cov.modeled_ratio == pytest.approx(0.5)  # modeled/total = 1/2
+
+
+def test_evidence_status_distinguishes_identical_yellow_units():
+    body = "first\n\nsecond\n\nthird"
+    findings = [
+        _f(name, verdict, FindingOrigin(source="HEADING_STEP", category=AuditCategory.STEP, excerpt=excerpt))
+        for name, verdict, excerpt in [
+            ("na", AuditVerdict.NA, "first"), ("unknown", AuditVerdict.UNRESOLVED, "second"),
+            ("mixed-na", AuditVerdict.NA, "third"), ("mixed-unknown", AuditVerdict.INDETERMINATE, "third"),
+        ]
+    ]
+    summary = build_text_coverage(body, findings)
+    assert summary.uncovered == 3 and summary.coverage_rate == 0
+    assert [u.evidence_status for u in summary.units] == ["confirmed", "conservative", "conservative"]
+    legacy = summary.model_dump()
+    for unit in legacy["units"]:
+        del unit["evidence_status"]
+    assert all(u.evidence_status is None for u in type(summary).model_validate(legacy).units)

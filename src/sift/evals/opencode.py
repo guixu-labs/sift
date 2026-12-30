@@ -20,6 +20,7 @@ tool_use_id 两趟关联(更简单)。
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from pathlib import Path
 
 from sift.evals.transcript import (
@@ -32,8 +33,19 @@ from sift.evals.transcript import (
 from sift.models import ToolCallRecord
 
 
-def is_opencode_session(path: Path) -> bool:
+@dataclass(frozen=True)
+class RecordTranscript:
+    """Already normalized run input. Only OpenCode has session metadata."""
+
+    name: str
+    records: list[dict]
+    opencode_info: dict | None = None
+
+
+def is_opencode_session(path: Path | RecordTranscript) -> bool:
     """opencode export 产物:.json 后缀 + 顶层有 info/messages 两键。"""
+    if isinstance(path, RecordTranscript):
+        return path.opencode_info is not None
     if path.suffix != ".json":
         return False
     try:
@@ -43,7 +55,7 @@ def is_opencode_session(path: Path) -> bool:
     return isinstance(data, dict) and {"info", "messages"} <= set(data)
 
 
-def transcript_source(path: Path) -> str:
+def transcript_source(path: Path | RecordTranscript) -> str:
     """transcript 来源标签(与 ``is_opencode_session`` 同判据):``'opencode'`` / ``'cc'``。
 
     供 audit 报告标注每条 transcript 来自哪侧(cc `.jsonl` / opencode export `.json`);
@@ -183,16 +195,23 @@ def _normalize_opencode_v2_message(m: dict, *, keep_context: bool = False) -> di
 def skill_span_has_execution(span: list[dict]) -> bool:
     """Count non-Skill tools or a real user reply, never synthetic tool results."""
     for record in span:
-        message = record["message"]
-        for block in message["content"]:
-            if message["role"] == "assistant" and block["type"] == "tool_use" and block["name"] != "Skill":
+        message = record.get("message") or {}
+        role, content = message.get("role"), message.get("content")
+        if isinstance(content, str):
+            if role == "user" and content.strip():
                 return True
-            if message["role"] == "user" and block["type"] == "text" and block["text"].strip():
+            continue
+        for block in content or []:
+            if role == "assistant" and block.get("type") == "tool_use" and block.get("name") != "Skill":
+                return True
+            if role == "user" and block.get("type") == "text" and block.get("text", "").strip():
                 return True
     return False
 
 
-def build_digest_from_opencode(path: Path, root: str | None = None, *, locate_turns: bool = False) -> SessionDigest:
+def build_digest_from_opencode(
+    path: Path | RecordTranscript, root: str | None = None, *, locate_turns: bool = False
+) -> SessionDigest:
     """解析 opencode export 单 session → SessionDigest(薄封装,与 cc build_digest 同形)。
 
     路径:``_records_from_opencode`` 把 opencode export 归一成 cc-record 形(字段映射)→
@@ -202,10 +221,12 @@ def build_digest_from_opencode(path: Path, root: str | None = None, *, locate_tu
     skill 切片保留真实 agent，另以当前调用标记区分同一条消息中并列加载的技能。
     ``locate_turns`` 透传重建器(控 ``[T{idx}] `` 前缀与 ``ToolCallRecord.turn``,默认关)。
     """
-    sess = load_opencode_session(path)
-    records = opencode_records(sess, include_inactive=False)
+    if isinstance(path, RecordTranscript):
+        records, info = path.records, path.opencode_info or {}
+    else:
+        sess = load_opencode_session(path)
+        records, info = opencode_records(sess, include_inactive=False), sess["info"]
     d = _digest_from_records(records, root, locate_turns=locate_turns)
-    info = sess["info"]
     anchor = info.get("_sift_skill_slice")
     if isinstance(anchor, dict) and anchor.get("name"):
         d.skill_used = anchor["name"]

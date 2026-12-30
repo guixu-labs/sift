@@ -27,6 +27,7 @@ audit(transcript 对账)把若干 transcript 的实测行为与 skill 声明的�
 from __future__ import annotations
 
 from enum import Enum
+from typing import Literal
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -272,6 +273,8 @@ class TextCoverageUnit(BaseModel):
     end: int = 0
     text: str = ""
     state: str = ""
+    # Old reports lack this field. Never promote their display state to confirmed evidence.
+    evidence_status: Literal["confirmed", "conservative", "not_applicable"] | None = None
     # 该单元所属标题(codeblock 专属:fence 开块时所处的 heading,OUTPUT_FORMAT 按
     # 它回指)。其余 kind 恒空——标题归属看相邻 heading 单元,不冗余存。
     heading: str = ""

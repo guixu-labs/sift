@@ -1663,6 +1663,15 @@ sift audit path/to/decl/ --transcript opencode-session.json                   # 
 
 ### 13.2 审 skill（`--kind skill`）
 
+**OpenCode 原生目录**可以只提供根目录。自动模式按会话、成功的显式 Skill 调用和历史正文版本切片，可能发起多次模型请求。指定声明时只审计命中该 Skill 的会话，默认审整条会话，传 `--kind skill` 可收窄到调用段。
+
+```bash
+sift audit --run ./sessions -o ./reports
+sift audit ./skills/docs --run ./sessions --kind skill -o ./docs-reports
+```
+
+目录模式在输出目录写入 `run-summary.json`、`results.jsonl` 和每个成功作业的独立报告。原有 workflow bundle 仍需声明，继续在输出根目录生成 `audit-report.json`。 详见[原生目录审计](skill-evidence.md)。
+
 skill 按 transcript 里的 `Skill` 工具调用切——**scope-aware last-invoked-owns**：每个 `Skill`（target）调用起一段、归该 skill 到同作用域下一次 `Skill` 调用或作用域结束；子 agent（`Agent` 工具）是独立作用域，其 record 带 `parent_tool_use_id`、不污染主 skill 归属。target 调多次 → 多段 → 多 transcript 聚合。
 
 ```bash

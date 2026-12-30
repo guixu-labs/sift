@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
@@ -38,18 +38,19 @@ from sift.concurrency import (
     configure_max_concurrent,
 )
 from sift.errors import InputError, SiftError
+from sift.evals.opencode import RecordTranscript
 from sift.evals.opencode_db import export_session, list_sessions, resolve_session
 from sift.evals.structured import is_structured_records, load_structured_records
 from sift.execution.error_triage import classify_error, unresolved_cause_info
 from sift.models.audit_models import AuditVerdict
-from sift.parser import parse_skill_md, resolve_skill_dir
+from sift.parser import parse_skill_content, parse_skill_md, resolve_skill_dir
 
 
 @dataclass(frozen=True)
 class _AuditInputOptions:
     """声明与会话输入的解析选项。"""
 
-    skill_path: Path
+    skill_path: Path | None
     output_dir: Path | None
     kind: str | None
     db: Path | None
@@ -85,7 +86,7 @@ class _PreparedAuditInput:
 
     name: str
     body: str
-    transcript: list[Path]
+    transcript: list[Path | RecordTranscript]
     fm_tools: dict[str, str]
     display_names: list[str] | None
     aux_tool_traces: list | None
@@ -279,7 +280,7 @@ _AUDIT_SUGGEST_HELP = (
 
 
 _AUDIT_SKILL_PATH_ARGUMENT = typer.Argument(
-    ...,
+    None,
     help=(_AUDIT_SKILL_PATH_HELP),
 )
 
@@ -330,7 +331,7 @@ _AUDIT_DB_OPTION = typer.Option(
 _AUDIT_RUN_OPTION = typer.Option(
     None,
     "--run",
-    help="导出的 workflow run 目录；与 --transcript、--db 互斥；不支持 --kind root",
+    help="workflow bundle 或 OpenCode 原生会话目录。仅原生目录可省略声明并自动审计，可能产生多次模型调用。",
 )
 
 _AUDIT_SESSION_OPTION = typer.Option(
@@ -356,7 +357,7 @@ _AUDIT_SUGGEST_OPTION = typer.Option(
 class AuditCommandOptions:
     """Command option declarations; parsed with Typer before execution."""
 
-    skill_path: Path = _AUDIT_SKILL_PATH_ARGUMENT
+    skill_path: Optional[Path] = _AUDIT_SKILL_PATH_ARGUMENT
     transcript: Optional[list[Path]] = _AUDIT_TRANSCRIPT_OPTION
     output_dir: Optional[Path] = _AUDIT_OUTPUT_DIR_OPTION
     model: Optional[str] = _AUDIT_MODEL_OPTION
@@ -854,35 +855,24 @@ def _print_audit_suggestion_summary(report) -> None:
     # token_usage 之外,须并计——否则上面建议行说 133s、底下汇总却只报判定 19s,自相矛盾。
 
 
-def _prepare_audit_input(options: _AuditInputOptions, temporary: _AuditTemporaryInputs) -> _PreparedAuditInput:
+def _prepare_audit_input(
+    options: _AuditInputOptions, temporary: _AuditTemporaryInputs, declaration
+) -> _PreparedAuditInput:
     """读取声明并准备会话输入，临时文件由调用方按原顺序清理。"""
-    skill_path = options.skill_path
     output_dir = options.output_dir
     kind = options.kind
     db = options.db
     session = options.session
     transcript = options.transcript
     locate_turns = options.locate_turns
-    max_concurrent = options.max_concurrent
     run = options.run
-    _configure_audit_concurrency(max_concurrent)
-
-    name, _desc, _content, _frontmatter, body = parse_skill_md(skill_path)
-    # frontmatter 工具白名单(agent 声明的 tools: / skill 的 allowed-tools:)喂越界
-    # 视图对账(第四声明源;抽不出 → 空 dict,引擎侧零影响)。
-    fm_tools = frontmatter_tool_names(_frontmatter)
+    name, _, body, fm_tools = declaration
 
     if kind is not None and kind not in ("skill", "agent", "root"):
         console.print((f"[red]Error:[/red] --kind 只接受 skill / agent / root,收到 {kind!r}"))
         raise typer.Exit(code=2)
 
     out = output_dir or Path("output")
-
-    # 输入源:--db 与 --transcript 互斥;--session 仅搭 --db;都不给 → exit 2。
-    _validate_audit_inputs(db, session, transcript, run)
-    if run is not None and kind == "root":
-        console.print("[red]Error:[/red] run 输入暂不支持 --kind root")
-        raise typer.Exit(code=2)
 
     transcript = transcript or []
     run_id: str | None = None
@@ -935,9 +925,9 @@ def _prepare_audit_input(options: _AuditInputOptions, temporary: _AuditTemporary
     return _PreparedAuditInput(name, body, transcript, fm_tools, display_names, aux_tool_traces, out, run_metadata)
 
 
-def _execute_audit(inputs: _PreparedAuditInput, options: _AuditEngineOptions):
+def _execute_audit(inputs: _PreparedAuditInput, options: _AuditEngineOptions, suggest=False):
     """调用审计引擎，只在存在补充证据通道证据或显示名时传入对应选项。"""
-    return TranscriptAuditor().audit(
+    report = TranscriptAuditor().audit(
         skill_name=inputs.name,
         skill_body=inputs.body,
         transcripts=inputs.transcript,
@@ -952,17 +942,36 @@ def _execute_audit(inputs: _PreparedAuditInput, options: _AuditEngineOptions):
             display_names=inputs.display_names,
         ),
     )
+    if suggest:
+        _attach_audit_suggestions(report, inputs.body, options.model)
+    return report
 
 
 def _run_audit_command(
     input_options: _AuditInputOptions, engine_options: _AuditEngineOptions, output_options: _AuditOutputOptions
 ) -> None:
     """依次准备输入、审计和输出，保留错误提示及临时文件清理顺序。"""
-    input_options = replace(input_options, skill_path=resolve_skill_dir(input_options.skill_path))
     temporary = _AuditTemporaryInputs()
     try:
-        prepared = _prepare_audit_input(input_options, temporary)
-        report = _execute_audit(prepared, engine_options)
+        run = input_options.run
+        _validate_audit_inputs(input_options.db, input_options.session, input_options.transcript, run)
+        if run is not None and input_options.kind == "root":
+            raise InputError("run 输入暂不支持 --kind root")
+        if run is not None and not run.is_dir():
+            raise InputError(f"run 目录不存在: {run}")
+        _configure_audit_concurrency(input_options.max_concurrent)
+        declaration = None
+        if input_options.skill_path is not None:
+            name, _, raw, fm, body = parse_skill_md(resolve_skill_dir(input_options.skill_path))
+            declaration = name, raw, body, frontmatter_tool_names(fm)
+        markers = ("workflow.json", "workflow.schema.json")
+        if run is not None and not any(os.path.lexists(run / f) for f in markers):
+            _audit_native_directory(input_options, engine_options, output_options, declaration)
+            return
+        if declaration is None:
+            raise InputError("仅 OpenCode 原生 --run 目录可省略声明路径 SKILL_PATH")
+        prepared = _prepare_audit_input(input_options, temporary, declaration)
+        report = _execute_audit(prepared, engine_options, output_options.suggest)
         if prepared.run_metadata is not None:
             report.run = prepared.run_metadata
             report.transcript_sources = ["run"] * len(report.transcripts)
@@ -978,28 +987,53 @@ def _run_audit_command(
     finally:
         temporary.cleanup()
 
-    name, body, out = prepared.name, prepared.body, prepared.out
-    model = engine_options.model
-    suggest = output_options.suggest
-    output_format = output_options.output_format
-    open_browser = output_options.open_browser
+    report_path, html_path = _write_audit_reports(report, prepared.out)
 
-    # 改进建议(--suggest 可选,CLI 层后处理——引擎零感知,run 内 compliance 不经这里)。
-    # build_suggestions 永不外抛:无 FAIL → None(正常终态不落盘);残缺/失败 → 空结果 +
-    # skipped_reason(异常态留痕)。token 记在结果自身,不进 report.token_usage(扁平数值键)。
-    if suggest:
-        _attach_audit_suggestions(report, body, model)
-
-    report_path, html_path = _write_audit_reports(report, out)
-
-    if output_format == "json":
+    if output_options.output_format == "json":
         console.print(report.model_dump_json(indent=2))
         console.print(f"Written to {report_path}")
         return
 
-    _print_audit_report(report, name, report_path, html_path)
+    _print_audit_report(report, prepared.name, report_path, html_path)
 
-    if open_browser:
+    if output_options.open_browser:
         import webbrowser
 
         webbrowser.open(f"file://{html_path.resolve()}")
+
+
+def _audit_native_directory(inputs, engine, output, declaration):
+    from sift.audit._skill_body import Body
+    from sift.cli.commands._native_audit import run_directory
+
+    if inputs.kind not in (None, "skill"):
+        raise InputError("OpenCode 原生目录仅支持 --kind skill")
+    if output.open_browser:
+        raise InputError("原生目录生成多份报告，不支持 --open")
+    supplied = None
+    tools = {}
+    if declaration is not None:
+        name, raw, body, tools = declaration
+        if not name or not body:
+            raise InputError("声明缺少 Skill 名称或正文")
+        offset = 1 + raw.count("\n", 0, len(raw.rstrip()) - len(body))
+        supplied = (name, Body("complete", raw, body, offset))
+
+    def execute(job, target):
+        declared = tools
+        if not supplied and job.body.file_hash:
+            name, _, _, fm, _ = parse_skill_content(job.body.raw)
+            if name and name != job.name:
+                raise InputError("历史声明与调用名称冲突")
+            declared = frontmatter_tool_names(fm)
+        prepared = _PreparedAuditInput(job.name, job.body.text, job.segments, declared, None, None, target)
+        return _execute_audit(prepared, engine, output.suggest)
+
+    try:
+        summary = run_directory(inputs.run, inputs.output_dir or Path("output"), supplied,
+                                not supplied or inputs.kind == "skill", execute, _write_audit_reports)
+    except OSError as exc:
+        raise InputError(f"无法读写原生目录或报告: {exc}") from exc
+    console.print_json(data=summary)
+    if summary["failed"] or summary["pending"]:
+        raise typer.Exit(code=130 if summary["status"] == "cancelled" else 1)

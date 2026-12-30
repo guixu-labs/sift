@@ -221,6 +221,15 @@ sift gate output/benchmark.json --min-win-rate 0.5  # 加主观盲评阈值
 
 ### `audit` — 真实 transcript 对账
 
+**OpenCode 原生目录**可以只提供根目录。自动模式按会话、成功的显式 Skill 调用和历史正文版本切片，可能发起多次模型请求。指定声明时只审计命中该 Skill 的会话，默认审整条会话，传 `--kind skill` 可收窄到调用段。
+
+```bash
+sift audit --run ./sessions -o ./reports
+sift audit ./skills/docs --run ./sessions --kind skill -o ./docs-reports
+```
+
+目录模式在输出目录写入 `run-summary.json`、`results.jsonl` 和每个成功作业的独立报告。原有 workflow bundle 仍需声明，继续在输出根目录生成 `audit-report.json`。 详见[原生目录审计](docs/skill-evidence.md)。
+
 把真实会话 transcript 与 SKILL.md 对账，判指令遵循性。不 re-run，直接对账历史执行（支持多 transcript 聚合）。对账对象默认是整条 transcript（不带 `--kind` 的宽松全 session 模式，skill/agent/root 声明共同默认）；带 `--kind` 精确收窄到三类作用域之一：**skill**（被 `Skill` 调用）/ **agent**（被 dispatch 的子 agent）/ **root**（顶层主 agent / 编排者）。不传但 transcript 含可收窄锚点时黄字对称提示可加 `--kind`（非阻断）。`--transcript` 吃 cc 会话 `.jsonl` 或 **opencode session `.json`**（`opencode session export <sessionID>` 导出，opencode 1.x/2.x 两种导出格式都认；按格式自动分派);或直接给 opencode **`.db` 文件**(`--db`,内部自动 list/export/audit,单 session 自动选、多个列出让你挑)。可选 `--suggest` 对 FAIL 做三类归因并起草改 skill / 改声明建议(默认关,审计保持纯判决,建议仅供参考)。
 
 ```bash
