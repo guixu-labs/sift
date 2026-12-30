@@ -1,0 +1,12 @@
+[
+  {"tool":"read","args":{"filePath":"/a/docs/SKILL.md"},"output":"<path>/a/docs/SKILL.md</path>\n<type>file</type>\n<content>\n1: # Docs\n2: body\n</content>","expected":[["b-read","docs","complete","# Docs\nbody"]]},
+  {"tool":"read","args":{"path":"C:\\skills\\docs\\SKILL.md","limit":1},"output":"1: first","expected":[["b-read","docs","partial",""]]},
+  {"tool":"bash","args":{"command":"cat '/a dir/docs/SKILL.md'"},"output":"# Docs\nbody\n","expected":[["b-shell","docs","complete","# Docs\nbody"]]},
+  {"tool":"shell","args":{"command":"cat docs/SKILL.md more/SKILL.md"},"output":"mixed","expected":[["b-shell","docs","missing",""],["b-shell","more","missing",""]]},
+  {"tool":"shell","args":{"command":"cat docs/SKILL.md | grep example"},"output":"example","expected":[["b-shell","docs","missing",""]]},
+  {"tool":"exec_command","args":{"cmd":"pwd && printf '== md ==' && sed -n '2,3p' docs/SKILL.md"},"output":"/repo\n== md ==\nsecond\nthird\n","expected":[["b-shell","docs","partial",""]]},
+  {"tool":"exec","args":{"input":"exec_command({cmd:\"cat /home/u/.agents/skills/docs/SKILL.md\"})"},"output":"# Docs\nbody","expected":[["b-shell","docs","complete","# Docs\nbody"]]},
+  {"tool":"bash","args":{"command":"grep foo docs/SKILL.md; cat foo > docs/SKILL.md"},"output":"foo","expected":[]},
+  {"command":"/docs","system":"Base directory for this skill: /x/docs\n\n# Docs\nbody","expected":[["c","docs","complete","# Docs\nbody"]]},
+  {"command":"/docs","system":"# Docs\nbody\n\nBase directory for this skill: /x/docs\nRelative paths in this skill are relative to the base.\n\nuser task","expected":[["c","docs","complete","# Docs\nbody"]]}
+]

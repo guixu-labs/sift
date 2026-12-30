@@ -1,8 +1,9 @@
-"""Read-only session discovery and explicit Skill events. No model or CLI dependency."""
+"""Read-only session discovery and Skill evidence. No model or CLI dependency."""
 
 from __future__ import annotations
 
 import json
+import re
 from collections import Counter, defaultdict
 from collections.abc import Iterator
 from contextlib import ExitStack
@@ -11,6 +12,8 @@ from hashlib import sha256
 from pathlib import Path
 
 from sift.audit._session_db import READ_ERRORS, Database, InvalidSource, SessionRef
+from sift.audit._skill_body import Body, explicit_body, injection, text_of
+from sift.audit._skill_reads import READ_TOOLS, merge_reads, reads
 from sift.evals.opencode import normalize_opencode_session, opencode_records, skill_input_name
 from sift.evals.structured import load_structured_records
 from sift.evals.transcript import _records_from_cc
@@ -42,11 +45,19 @@ class Invocation:
     output: object
     reason: str
     sources: tuple[Path, ...]
+    form: str
+    body: Body
+    path: str = ""
+    version: str = ""
+    target_index: int = 0
+    parent_tool_use_id: str | None = None
 
     @property
     def invocation_id(self) -> str:
         # Paths and iterator order are not stable across exports.
         key = (self.session_id, self.message_id, self.message_index, self.part_index, self.call_id)
+        if self.form.startswith("b-"):
+            key += (self.form, self.target_index, self.path)
         return sha256(json.dumps(key).encode()).hexdigest()
 
 
@@ -61,7 +72,7 @@ def _blocks(records):
 
 
 def _analyze_session(record: Session) -> list[Invocation]:
-    """Collect explicit attempts from one normalized audit session."""
+    """Collect evidence only. A successful read does not imply a Skill invocation."""
     if record.error:
         raise ValueError(record.error)
 
@@ -75,40 +86,119 @@ def _analyze_session(record: Session) -> list[Invocation]:
         elif block.get("type") == "tool_use":
             tid = block.get("id")
             calls[sid, tid] += 1
-            if str(block.get("name")).lower() == "skill" and message.get("role") == "assistant":
+            tool = str(block.get("name")).lower()
+            if block.get("_sift_legacy_anchor") or (
+                message.get("role") == "assistant" and (tool == "skill" or tool in READ_TOOLS)
+            ):
                 attempts.append((sid, tid, i, rec, message, pos, block))
 
     events = []
+    anchors = Counter()
     for sid, tid, index, rec, msg, pos, block in attempts:
         inp = block["input"] if isinstance(block.get("input"), dict) else {}
         skill = skill_input_name(inp).rsplit(":", 1)[-1]
         matches = results[sid, tid]
         ambiguous = calls[sid, tid] > 1 or len(matches) > 1
         result = matches[0] if tid and len(matches) == 1 and not ambiguous else {}
-        status = block.get("_sift_inactive_skill")
+        status = block.get("_sift_inactive_skill") or block.get("_sift_status")
         if result.get("is_error") or block.get("_sift_is_error"):
             status = "error"
         elif not status:
             status = "completed" if result else "unknown"
         elif status == "missing_status":
             status = "unknown"
+        location = (sid, msg.get("id") or rec.get("event_id") or rec.get("uuid") or "",
+                    rec.get("_sift_message_index", index), block.get("_sift_part_index", pos), str(tid or ""))
+        output = result.get("content")
         reason = ""
-        if not skill:
-            reason = "missing_name"
-        elif not tid:
+        if not tid:
             reason = "missing_call_id"
         elif ambiguous:
             reason = "ambiguous_call_id"
         elif status != "completed":
             reason = status
-        elif not result.get("content"):
+        elif not output:
             reason = "missing_output"
-        events.append(Invocation(
-            sid, msg.get("id") or rec.get("event_id") or rec.get("uuid") or "",
-            rec.get("_sift_message_index", index), block.get("_sift_part_index", pos),
-            str(tid or ""), skill, status, result.get("content"), reason, record.sources,
-        ))
+        tool = str(block.get("name")).lower()
+        if tool == "skill":
+            legacy = block.get("_sift_legacy_anchor")
+            if legacy:
+                anchors[index, skill] += 1
+            events.append(Invocation(
+                *location, skill, status, output, reason if skill else "missing_name", record.sources,
+                "legacy" if legacy else "a", explicit_body(skill, output),
+            ))
+        else:
+            for n, read in enumerate(reads(tool, inp, output)):
+                if anchors[index, read.skill]:
+                    anchors[index, read.skill] -= 1
+                    continue
+                events.append(Invocation(
+                    *location, read.skill, status if status != "completed" else "observed_read", output,
+                    reason or "read_intent_unconfirmed", record.sources, "b-read" if tool == "read" else "b-shell",
+                    read.body if not reason else Body("missing"), read.path, read.version, n, rec.get("parent_tool_use_id"),
+                ))
+    events.extend(_injections(record, anchors))
+    events.sort(key=lambda e: (e.message_index, e.part_index))
+    _merge_fragments(events)
     return events
+
+
+def _injections(session, anchors):
+    for i, rec in enumerate(session.records):
+        msg = rec.get("message") or {}
+        if msg.get("role") != "user":
+            continue
+        content = msg.get("content")
+        if isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
+            continue
+        text = text_of(content)
+        tag = re.search(r"<command-name>\s*([^<>]+?)\s*</command-name>", text)
+        command = re.match(r"^/(?:[\w.-]+:)?([\w.-]+)(?:\s|$)", tag[1] if tag else text)
+        sid = rec.get("native_session_id") or session.session_id
+        if command and i + 1 < len(session.records):
+            found = None
+            for following in session.records[i + 1:i + 3]:
+                system = following.get("message") or {}
+                if (system.get("role") != "system" or (following.get("native_session_id") or session.session_id) != sid
+                        or following.get("parent_tool_use_id") != rec.get("parent_tool_use_id")):
+                    break
+                text = text_of(system.get("content"))
+                if "Base directory for this skill:" in text:
+                    found = injection(text, command[1])
+                    break
+        elif i == 0:
+            found = injection(text, None)
+        else:
+            continue
+        if found:
+            name, path, body = found
+            if anchors[i, name]:
+                continue
+            yield Invocation(sid, msg.get("id") or rec.get("event_id") or rec.get("uuid") or "",
+                             rec.get("_sift_message_index", i), 0, "", name, "injected", text,
+                             "" if body.status == "complete" else body.status, session.sources, "c", body, path)
+
+
+def _merge_fragments(events):
+    # Keep each call's evidence independent. Only the closing read can complete a declaration.
+    groups = defaultdict(list)
+    for i, event in enumerate(events):
+        if event.version and event.load_status == "observed_read":
+            groups[event.session_id, event.parent_tool_use_id, event.path, event.version].append(i)
+    for indices in groups.values():
+        if len(indices) < 2:
+            continue
+        merged = merge_reads([events[i].body for i in indices])
+        if merged.status == "conflict":
+            for i in indices:
+                events[i] = replace(events[i], body=replace(events[i].body, status="conflict"))
+        elif merged.status == "complete":
+            last = indices[-1]
+            body = events[last].body
+            if body.status == "partial" and body.lines and not body.truncated:
+                events[last] = replace(events[last], body=merged)
+
 
 
 _DB = {".db", ".sqlite", ".sqlite3"}

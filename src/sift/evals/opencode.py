@@ -388,6 +388,8 @@ def _append_opencode_message(
         if locations:
             block["_sift_part_index"] = pos
         status = state.get("status")
+        if locations and name != "Skill":
+            block["_sift_status"] = status or "unknown"
         if name == "Skill":
             skill = skill_input_name(mapped)
             if status == "completed" and skill:
