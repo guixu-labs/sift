@@ -143,7 +143,7 @@ def _commands(args):
 
 
 def _segments(command):
-    # Protect just the redacted directory component, leaving real redirects to shlex.
+    # Mask <workspace> path components so shlex only treats real redirects as operators.
     if "\0" in command:
         return
     command = re.sub(r"""(?<![^/\s='"<>])<workspace>(?=/|$|[\s'";&|])""", "\0", command)
